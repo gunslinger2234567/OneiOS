@@ -686,14 +686,16 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 |---|---|---|
 | a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` and its Linux jobs only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
 | a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all build jobs (skipped if `release.sh` already published that tag) | the runtime and the APK on the release of the tag |
-| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
+| a dispatch on `main` with `publish` checked (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
+| a dispatch on any branch with `publish` unchecked | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | nothing: a versioned dry run, no tag or release |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
 - **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
   pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
-  `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
+  `N.N.N[-suffix]`; when `publish` is checked its commit must be on `main`, while an unchecked dispatch may build
+  any branch as a dry run. A tag whose GitHub release already exists (published from a build machine by
   `scripts/release/release.sh`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
 - **checks**: lightweight ~20s gate on every run: `app/` must be an empty submodule folder; no firmware and no Python in
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
@@ -748,7 +750,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   A new release is uploaded as a draft, then published after remote asset digests have been checked.
   The `runtime` verdict still requires both jobs. A workflow edit can change their cache keys, so a cold build is
   not a speed comparison if no compatible fallback is available.
-  Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
+  Dispatch with `publish=false` to verify a versioned build without creating a tag or release; it can run from
+  any branch. `publish=true` remains main-only and the release job checks `main` again before publishing.
   If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
 - The **Linux APK jobs** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
   Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with

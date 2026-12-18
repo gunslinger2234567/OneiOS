@@ -15,11 +15,12 @@ NSArray *oneios_appleid_absinthe_requests(void);
 BOOL oneios_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeychainManager, NSError **error);
 BOOL oneios_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class failingBagValueClass, NSError **error);
 BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error);
+BOOL oneios_appleid_activate_auth_session(Class nsURLSession, NSError **error);
 BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError **error);
 BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **error);
 BOOL oneios_appleid_activate_storefront(Class account, Class httpURLResponse, NSError **error);
 BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class urlRequestProperties, NSError **error);
-BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError **error);
+BOOL oneios_appleid_activate_store_protocol(Class amsURLProtocolHandler, NSError **error);
 
 #if ONEIOS_APPLEID_TEST
 void oneios_appleid_reset_for_test(void);

@@ -102,6 +102,20 @@ static void test_store_host_and_headers(void)
     assert(oneios_store_header_is_store_front_c(NULL) == 0);
 }
 
+static void test_auth_endpoints(void)
+{
+    assert(oneios_appleid_is_auth_endpoint_c("auth.itunes.apple.com") == 1);
+    assert(oneios_appleid_is_auth_endpoint_c("pd.itunes.apple.com") == 1);
+    assert(oneios_appleid_is_auth_endpoint_c("entitlements.itunes.apple.com") == 1);
+    assert(oneios_appleid_is_auth_endpoint_c("gsa.apple.com") == 1);
+    assert(oneios_appleid_is_auth_endpoint_c("gsa.apple.com.evil.example") == 0);
+    assert(oneios_appleid_is_auth_endpoint_c("auth.itunes.apple.com.evil.example") == 0);
+    assert(oneios_appleid_is_auth_endpoint_c("buy.itunes.apple.com") == 0);
+    assert(oneios_appleid_is_auth_endpoint_c("AUTH.ITUNES.APPLE.COM") == 0);
+    assert(oneios_appleid_is_auth_endpoint_c(NULL) == 0);
+    assert(oneios_appleid_is_auth_endpoint_c("") == 0);
+}
+
 static void test_storefront_normalization(void)
 {
     // ,32 (macOS) -> ,29 normalization needed; ,29 and plain storefronts pass through.
@@ -273,6 +287,7 @@ int main(void)
     test_activation_mg_filter();
     test_location_target();
     test_store_host_and_headers();
+    test_auth_endpoints();
     test_storefront_normalization();
     test_os_version_helpers();
     test_store_download_decisions();

@@ -497,7 +497,9 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   pulled ioslog must be searched for `oneios-fairplay: selector 100 (provisioning (adid)) from adid (in=144
   out=144): 0x0` before the v0.1.72 answer can be called exercised; the repo's own next steps if `-43004` stays are
   the system-container mapping (hosted 0129, opt-in `oneios-container-fix=1`, default `0`, host-tested only) and
-  `oneios-sysfail=containermanagerd_system,akd,adid`; and `AKAnisetteError Code=-8007` is not explained anywhere in
+  `oneios-sysfail=containermanagerd_system,akd,adid`; the Apple ID shim's sign-in diagnostics (docs/sapd.md) log
+  auth endpoint HTTP status, NSError domain/code and failure fields plus the SSV SAP fallback NSError domain/code;
+  and `AKAnisetteError Code=-8007` is not explained anywhere in
   this repository (it appears only in boot logs, after an `-8004`/`-43004` pair). `A5`, `A9`, `A25`, `A28`, `A30` and
   `A33` are likewise undocumented; only `A4`, `A6`, `A7`, `A14` and `A26`/`A27` are.
   The pulled logs of that boot (`xnuhost-24B156-v0.1.72.log`, `oneios-v0.1.72-24B156-errors-bundle.txt`, S25 Ultra

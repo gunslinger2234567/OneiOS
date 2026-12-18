@@ -319,10 +319,10 @@ selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24
 is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
 the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
 
-- `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
-  `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
+- `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `adid`,
+  `accountsd`, `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
   `libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib` when `sapd` is also active):
-  - In `akd` and `accountsd`: interposes `SecItemAdd` / `SecItemUpdate` and hooks `ACDKeychain` /
+  - In `akd`, `adid`, and `accountsd`: interposes `SecItemAdd` / `SecItemUpdate` and hooks `ACDKeychain` /
     `ACDKeychainManager` to downgrade passcode-bound (`akpu` / `kSecAttrAccessControl`) writes to
     `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`cku`) and clear `requiresTouchID`.
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
@@ -331,6 +331,21 @@ the remaining hooks of the same activator from being installed, and the activato
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
     so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).
+  - Sign-in diagnostics (always on, bounded): hooks `-[AMSURLProtocolHandler decodeMutableData:task:error:]` even
+    when `ONEIOS_STORE_DOWNLOAD` is unset (the STDRDL/STDQ download rewrite in the same hook stays behind
+    `ONEIOS_STORE_DOWNLOAD=1`), and every injected process (including `akd` and `adid`) hooks the public
+    `-[NSURLSession dataTaskWithRequest:completionHandler:]` (and `__NSCFURLSession` when that concrete subclass owns
+    its own implementation), wrapping the completion only for the allowlisted hosts.
+    Responses from `auth.itunes.apple.com`, `pd.itunes.apple.com`, `entitlements.itunes.apple.com` and
+    `gsa.apple.com` (allowlist `oneios_appleid_is_auth_endpoint_c`, host-tested in
+    `tools/sapd/compat/tests/test_compat_logic.c`) log one success or up to 32 failures per process:
+    `OneiOSAppleID: auth host=... path=... http=<status> err=<domain>:<code> bytes=<n> fields=<status,failureType,errorCode,errorDomain> ua=... sig=0|1`
+    (error level when any of HTTP status, NSError or `failureType` failed). The query string, header values other
+    than the rewritten User-Agent (only the presence of `X-Apple-ActionSignature` as `sig=0|1`), response body bytes,
+    credentials and tokens are not logged. The SSV FairPlay SAP fallback lines also print the exact NSError
+    domain/code for the failed `sapd` exchange and for the native signing fallback (`OneiOSAppleID: SSVFairPlaySAPSession
+    ... sapd unavailable (org.oneios.compat.appleid.store:501 (...))`). Read these lines in `ioslog.txt`
+    (`oneios-tool phone pull-log`).
 - `/System/Library/Extensions/liboneios-activation.dylib` (`tools/sapd/compat/OneiOSActivation.mm`) ->
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,

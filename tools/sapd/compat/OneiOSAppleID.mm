@@ -15,6 +15,9 @@
 //     suffix normalization (,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
 //     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
 //     ONEIOS_STORE_DOWNLOAD=1 (opt-in until phone-proven).
+//   - every injected process: bounded auth-response diagnostics for auth.itunes.apple.com,
+//     pd.itunes.apple.com, entitlements.itunes.apple.com and gsa.apple.com (NSURLSession and
+//     AMSURLProtocolHandler hooks); status/error metadata only, never bodies or credentials.
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
 #import "OneiOSAppleID.h"
 #import "AbsintheBag.h"
@@ -35,6 +38,9 @@
 #include <zlib.h>
 
 static os_unfair_lock oneios_appleid_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock oneios_auth_log_lock = OS_UNFAIR_LOCK_INIT;
+static unsigned oneios_auth_failure_logs;
+static BOOL oneios_auth_success_logged;
 static IMP oneios_original_acd_add;
 static IMP oneios_original_acd_update;
 static IMP oneios_original_acd_mgr_add;
@@ -53,6 +59,8 @@ static BOOL oneios_bag_value_hooked;
 static BOOL oneios_fairplay_agent_hooked;
 
 /* Store hooks (ported from ios-redfin libmescal.m). */
+static IMP oneios_original_nsurl_data_task_completion;
+static IMP oneios_original_nscfurl_data_task_completion;
 static IMP oneios_original_ssv_signature_with_data;
 static IMP oneios_original_ssv_sign_data_completion;
 static IMP oneios_original_ams_data_task_signpost;
@@ -66,6 +74,8 @@ static IMP oneios_original_reverse_push_sampling_percentage;
 static IMP oneios_original_set_reverse_push_type;
 static IMP oneios_original_reverse_push_type;
 static IMP oneios_original_store_protocol_decode;
+static BOOL oneios_nsurl_data_task_completion_hooked;
+static BOOL oneios_nscfurl_data_task_completion_hooked;
 static BOOL oneios_ssv_signature_with_data_hooked;
 static BOOL oneios_ssv_sign_data_completion_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
@@ -94,6 +104,108 @@ static NSError *oneios_appleid_error(NSString *reason)
     return [NSError errorWithDomain:@"org.oneios.compat.appleid"
                                code:1
                            userInfo:@{NSLocalizedDescriptionKey : reason}];
+}
+
+/* Diagnostics: keep the exact domain/code (and Apple's safe failure fields) instead of only a
+ * localized description, so a generic "Verification Failed" can be traced to its real cause. */
+static NSString *oneios_log_value(id value, NSUInteger maxLength)
+{
+    if (!value || value == [NSNull null])
+        return nil;
+    NSString *string = [value isKindOfClass:NSString.class] ? static_cast<NSString *>(value) : [value description];
+    if (!string)
+        return nil;
+    string = [string stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    if (string.length > maxLength)
+        string = [[string substringToIndex:maxLength] stringByAppendingString:@"..."];
+    return string;
+}
+
+static NSString *oneios_error_summary(NSError *error)
+{
+    if (!error)
+        return @"-";
+    NSString *description = oneios_log_value(error.localizedDescription, 96) ?: @"-";
+    return [NSString stringWithFormat:@"%@:%ld (%@)", error.domain, static_cast<long>(error.code), description];
+}
+
+static NSDictionary *oneios_auth_body_dictionary(id body)
+{
+    if ([body isKindOfClass:NSDictionary.class])
+        return static_cast<NSDictionary *>(body);
+    if (![body isKindOfClass:NSData.class])
+        return nil;
+    NSData *data = static_cast<NSData *>(body);
+    if (data.length == 0 || data.length > 64 * 1024)
+        return nil;
+    id parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class])
+        parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [parsed isKindOfClass:NSDictionary.class] ? static_cast<NSDictionary *>(parsed) : nil;
+}
+
+static NSString *oneios_auth_failure_fields(id body)
+{
+    NSDictionary *dictionary = oneios_auth_body_dictionary(body);
+    if (!dictionary)
+        return @"-";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *key in @[ @"status", @"failureType", @"errorCode", @"errorDomain" ]) {
+        NSString *value = oneios_log_value(dictionary[key], 64);
+        if (value.length > 0)
+            [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+    }
+    return parts.count > 0 ? [parts componentsJoinedByString:@","] : @"-";
+}
+
+static BOOL oneios_auth_body_failed(id body)
+{
+    NSDictionary *dictionary = oneios_auth_body_dictionary(body);
+    id failure = dictionary[@"failureType"];
+    return failure != nil && failure != [NSNull null];
+}
+
+/* Logs only status/error metadata for auth endpoints: no URL query, headers, body bytes or credentials. */
+static void oneios_log_auth_response(NSURLRequest *request, id response, id body, id errorObject)
+{
+    if (![request isKindOfClass:NSURLRequest.class])
+        return;
+    NSURL *url = request.URL;
+    if (!url || !oneios_appleid_is_auth_endpoint_c(url.host.UTF8String))
+        return;
+    NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class]
+                                  ? static_cast<NSHTTPURLResponse *>(response)
+                                  : nil;
+    long status = http ? static_cast<long>(http.statusCode) : 0;
+    NSError *error = [errorObject isKindOfClass:NSError.class] ? static_cast<NSError *>(errorObject) : nil;
+    BOOL bodyFailed = !error && status == 200 && oneios_auth_body_failed(body);
+    BOOL failed = error != nil || status != 200 || bodyFailed;
+
+    os_unfair_lock_lock(&oneios_auth_log_lock);
+    BOOL shouldLog = NO;
+    if (failed) {
+        if (oneios_auth_failure_logs < 32) {
+            oneios_auth_failure_logs++;
+            shouldLog = YES;
+        }
+    } else if (!oneios_auth_success_logged) {
+        oneios_auth_success_logged = YES;
+        shouldLog = YES;
+    }
+    os_unfair_lock_unlock(&oneios_auth_log_lock);
+    if (!shouldLog)
+        return;
+
+    NSData *bodyData = [body isKindOfClass:NSData.class] ? static_cast<NSData *>(body) : nil;
+    NSString *fields = oneios_auth_failure_fields(body);
+    NSString *ua = oneios_log_value([request valueForHTTPHeaderField:@"User-Agent"], 96) ?: @"-";
+    NSString *signature = [request valueForHTTPHeaderField:@"X-Apple-ActionSignature"].length > 0 ? @"1" : @"0";
+    os_log_with_type(OS_LOG_DEFAULT, failed ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT,
+                     "OneiOSAppleID: auth host=%{public}@ path=%{public}@ http=%ld err=%{public}@:%ld bytes=%lu "
+                     "fields=%{public}@ ua=%{public}@ sig=%{public}@",
+                     url.host ?: @"?", url.path ?: @"?", status, error ? error.domain : @"-",
+                     error ? static_cast<long>(error.code) : 0L, static_cast<unsigned long>(bodyData.length),
+                     fields, ua, signature);
 }
 
 unsigned oneios_appleid_roles_for_process(const char *progname)
@@ -1378,6 +1490,41 @@ static int oneios_store_resolve_compatible_download(NSDictionary *context, NSDic
     return 0;
 }
 
+/* --- NSURLSession auth-response diagnostics (akd/adid/accountsd and store daemons) ---
+ * Public Foundation API: completionHandler is (NSData *, NSURLResponse *, NSError *).
+ * NSURLSession is a class cluster: hook the public class and __NSCFURLSession separately when that
+ * concrete subclass owns its own implementation. */
+static id oneios_nsurl_data_task_completion_impl(IMP originalImp, id self, SEL selector, id request,
+                                                 id completionHandler)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, id, id)>(originalImp);
+    if (!completionHandler || ![request isKindOfClass:NSURLRequest.class])
+        return original(self, selector, request, completionHandler);
+    NSURL *url = static_cast<NSURLRequest *>(request).URL;
+    if (!url || !oneios_appleid_is_auth_endpoint_c(url.host.UTF8String))
+        return original(self, selector, request, completionHandler);
+    void (^originalHandler)(NSData *, NSURLResponse *, NSError *) =
+        (void (^)(NSData *, NSURLResponse *, NSError *))completionHandler;
+    void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) =
+        ^(NSData *body, NSURLResponse *response, NSError *error) {
+            oneios_log_auth_response(static_cast<NSURLRequest *>(request), response, body, error);
+            originalHandler(body, response, error);
+        };
+    return original(self, selector, request, (id)wrappedHandler);
+}
+
+static id oneios_nsurl_data_task_completion(id self, SEL selector, id request, id completionHandler)
+{
+    return oneios_nsurl_data_task_completion_impl(oneios_original_nsurl_data_task_completion, self, selector,
+                                                  request, completionHandler);
+}
+
+static id oneios_nscfurl_data_task_completion(id self, SEL selector, id request, id completionHandler)
+{
+    return oneios_nsurl_data_task_completion_impl(oneios_original_nscfurl_data_task_completion, self, selector,
+                                                  request, completionHandler);
+}
+
 /* --- SSV FairPlay SAP signing -> loopback sapd (the Apple ID sign-in gap) --- */
 static id oneios_ssv_signature_with_data(id self, SEL selector, id data, NSError *__autoreleasing *error)
 {
@@ -1395,8 +1542,13 @@ static id oneios_ssv_signature_with_data(id self, SEL selector, id data, NSError
     os_log_error(OS_LOG_DEFAULT,
                  "OneiOSAppleID: SSVFairPlaySAPSession signatureWithData %lu B -> sapd unavailable (%{public}@), "
                  "falling back to native signing",
-                 static_cast<unsigned long>(inputLength), sapdError);
-    return original(self, selector, data, error);
+                 static_cast<unsigned long>(inputLength), oneios_error_summary(sapdError));
+    id result = original(self, selector, data, error);
+    if (error && *error)
+        os_log_error(OS_LOG_DEFAULT,
+                     "OneiOSAppleID: SSVFairPlaySAPSession signatureWithData native fallback failed (%{public}@)",
+                     oneios_error_summary(*error));
+    return result;
 }
 
 static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
@@ -1419,8 +1571,15 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
         os_log_error(OS_LOG_DEFAULT,
                      "OneiOSAppleID: SSVFairPlaySAPSession signData(async) %lu B -> sapd unavailable (%{public}@), "
                      "falling back to native signing",
-                     static_cast<unsigned long>(inputLength), error);
-        original(self, selector, data, completionBlock);
+                     static_cast<unsigned long>(inputLength), oneios_error_summary(error));
+        original(self, selector, data, ^(NSData *nativeSignature, NSError *nativeError) {
+            if (nativeError)
+                os_log_error(OS_LOG_DEFAULT,
+                             "OneiOSAppleID: SSVFairPlaySAPSession signData(async) native fallback failed "
+                             "(%{public}@)",
+                             oneios_error_summary(nativeError));
+            completionBlock(nativeSignature, nativeError);
+        });
     });
 }
 
@@ -1621,7 +1780,8 @@ static long long oneios_reverse_push_type(id self, SEL selector)
     return 0;
 }
 
-/* --- Store download path (AMSURLProtocolHandler), gated behind ONEIOS_STORE_DOWNLOAD=1 --- */
+/* --- Store protocol hook (AMSURLProtocolHandler): auth-response diagnostics always on, the
+ * STDRDL/STDQ download rewrite gated behind ONEIOS_STORE_DOWNLOAD=1 --- */
 static int oneios_store_status_is_zero(NSDictionary *dictionary)
 {
     id status = dictionary[@"status"];
@@ -1640,12 +1800,15 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     auto original = reinterpret_cast<id (*)(id, SEL, id, id, NSError *__autoreleasing *)>(
         oneios_original_store_protocol_decode);
     id decoded = original(self, selector, mutableData, taskObject, error);
-    if (!decoded || (error && *error != nil) || !oneios_store_download_enabled())
-        return decoded;
-
+    NSError *decodeError = (error && *error != nil) ? *error : nil;
     NSURLSessionTask *task =
         [taskObject isKindOfClass:NSURLSessionTask.class] ? static_cast<NSURLSessionTask *>(taskObject) : nil;
-    if (!task)
+    NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
+    if (currentRequest.URL && oneios_appleid_is_auth_endpoint_c(currentRequest.URL.host.UTF8String)) {
+        id body = [mutableData isKindOfClass:NSData.class] ? mutableData : decoded;
+        oneios_log_auth_response(currentRequest, task.response, body, decodeError);
+    }
+    if (!decoded || decodeError || !oneios_store_download_enabled() || !task)
         return decoded;
     NSHTTPURLResponse *response = [task.response isKindOfClass:NSHTTPURLResponse.class]
                                       ? static_cast<NSHTTPURLResponse *>(task.response)
@@ -1661,7 +1824,6 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
         return decoded;
     NSDictionary *dictionary = static_cast<NSDictionary *>(decoded);
 
-    NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
     os_log(OS_LOG_DEFAULT,
            "OneiOSAppleID: decode path=%{public}@ status=%{public}@ failureType=%{public}@ songs=%lu", path ?: @"?",
            dictionary[@"status"] ?: @"nil", dictionary[@"failureType"] ?: @"nil",
@@ -1812,6 +1974,32 @@ static BOOL oneios_try_hook(BOOL *allOk, NSError **first, Class target, const ch
     return hooked;
 }
 
+BOOL oneios_appleid_activate_auth_session(Class nsURLSession, NSError **error)
+{
+    if (!nsURLSession)
+        return YES;
+    static const char *const kCompletionArgs[] = {"@", ":", "@", "@"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = oneios_replace_method(nsURLSession, "dataTaskWithRequest:completionHandler:", "@", kCompletionArgs,
+                                    sizeof(kCompletionArgs) / sizeof(kCompletionArgs[0]),
+                                    reinterpret_cast<IMP>(oneios_nsurl_data_task_completion),
+                                    &oneios_original_nsurl_data_task_completion,
+                                    &oneios_nsurl_data_task_completion_hooked,
+                                    @"-[NSURLSession dataTaskWithRequest:completionHandler:]", error);
+    Class concrete = ok ? objc_getClass("__NSCFURLSession") : Nil;
+    if (concrete && concrete != nsURLSession) {
+        /* Returns YES without hooking when the subclass only inherits the NSURLSession method. */
+        ok = oneios_replace_method(concrete, "dataTaskWithRequest:completionHandler:", "@", kCompletionArgs,
+                                   sizeof(kCompletionArgs) / sizeof(kCompletionArgs[0]),
+                                   reinterpret_cast<IMP>(oneios_nscfurl_data_task_completion),
+                                   &oneios_original_nscfurl_data_task_completion,
+                                   &oneios_nscfurl_data_task_completion_hooked,
+                                   @"-[__NSCFURLSession dataTaskWithRequest:completionHandler:]", error);
+    }
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    return ok;
+}
+
 BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError **error)
 {
     if (!ssvFairPlaySAPSession)
@@ -1948,11 +2136,10 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     return ok;
 }
 
-BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError **error)
+BOOL oneios_appleid_activate_store_protocol(Class amsURLProtocolHandler, NSError **error)
 {
-    /* Opt-in until the purchase/download flow is phone-proven on OneiOS. */
-    if (!oneios_store_download_enabled())
-        return YES;
+    /* Installed always for the capped auth-response diagnostics; the purchase/download rewrite in the
+     * same hook stays opt-in (ONEIOS_STORE_DOWNLOAD=1) until phone-proven. */
     if (!amsURLProtocolHandler)
         return YES;
     static const char *const kDecodeArgs[] = {"@", ":", "@", "@", "^@"};
@@ -1986,6 +2173,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_bag_array_hooked = NO;
     oneios_bag_value_hooked = NO;
     oneios_fairplay_agent_hooked = NO;
+    oneios_original_nsurl_data_task_completion = NULL;
+    oneios_original_nscfurl_data_task_completion = NULL;
     oneios_original_ssv_signature_with_data = NULL;
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ams_data_task_signpost = NULL;
@@ -1999,6 +2188,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_set_reverse_push_type = NULL;
     oneios_original_reverse_push_type = NULL;
     oneios_original_store_protocol_decode = NULL;
+    oneios_nsurl_data_task_completion_hooked = NO;
+    oneios_nscfurl_data_task_completion_hooked = NO;
     oneios_ssv_signature_with_data_hooked = NO;
     oneios_ssv_sign_data_completion_hooked = NO;
     oneios_ams_data_task_signpost_hooked = NO;
@@ -2012,6 +2203,10 @@ void oneios_appleid_reset_for_test(void)
     oneios_set_reverse_push_type_hooked = NO;
     oneios_reverse_push_type_hooked = NO;
     oneios_store_protocol_decode_hooked = NO;
+    os_unfair_lock_lock(&oneios_auth_log_lock);
+    oneios_auth_failure_logs = 0;
+    oneios_auth_success_logged = NO;
+    os_unfair_lock_unlock(&oneios_auth_log_lock);
     os_unfair_lock_lock(&oneios_store_compat_cache_lock);
     oneios_store_compat_cache = nil;
     os_unfair_lock_unlock(&oneios_store_compat_cache_lock);
@@ -2105,6 +2300,10 @@ static void oneios_appleid_apply(void)
             !oneios_appleid_activate_fairplay_agent(objc_getClass("AMSUserAgent"), &error)) {
             os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
+        /* Auth-response diagnostics in every injected process (akd/adid/accountsd included). */
+        error = nil;
+        if (!oneios_appleid_activate_auth_session(objc_getClass("NSURLSession"), &error))
+            os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         if (oneios_active_roles & kOneiOSAppleIDRoleStore) {
             /* 1. SSV FairPlay SAP signing -> loopback sapd (the Apple ID sign-in gap). */
             error = nil;
@@ -2126,9 +2325,9 @@ static void oneios_appleid_apply(void)
             if (!oneios_appleid_activate_reverse_push(objc_getClass("AMSPurchaseProtocolHandler"),
                                                       objc_getClass("AMSURLRequestProperties"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
-            /* 5. Store download path (opt-in: ONEIOS_STORE_DOWNLOAD=1 until phone-proven). */
+            /* 5. Store protocol diagnostics (always) and download path (opt-in: ONEIOS_STORE_DOWNLOAD=1). */
             error = nil;
-            if (!oneios_appleid_activate_store_download(objc_getClass("AMSURLProtocolHandler"), &error))
+            if (!oneios_appleid_activate_store_protocol(objc_getClass("AMSURLProtocolHandler"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
     }

@@ -102,6 +102,16 @@ static inline int oneios_location_is_target_process_c(const char *progname)
 
 /* --- Store sign-in and download decisions (from ios-redfin libmescal.m) --- */
 
+/* Hosts whose authentication responses the Apple ID shim logs (sign-in diagnostics): MZAuth,
+ * account entitlements and GSA/Anisette auth. Exact lower-case hosts only; no query/body match. */
+static inline int oneios_appleid_is_auth_endpoint_c(const char *host)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    return strcmp(host, "auth.itunes.apple.com") == 0 || strcmp(host, "pd.itunes.apple.com") == 0 ||
+           strcmp(host, "entitlements.itunes.apple.com") == 0 || strcmp(host, "gsa.apple.com") == 0;
+}
+
 /* True for the *.itunes.apple.com store endpoints (strict suffix, as in redfin: the bare
  * "itunes.apple.com" and foreign hosts do not count). */
 static inline int oneios_store_host_is_itunes_c(const char *host)

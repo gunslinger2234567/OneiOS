@@ -1,5 +1,30 @@
 # Releases
 
+## v0.1.96
+
+**Update both the OneOS 0.5.197 APK (version code 326) and the OneiOS 0.1.96 runtime.** On a base Galaxy S25, you can now keep using your configured engine while preparing the separate Gunyah guest.
+
+### Galaxy S25 engine selection
+
+- **Automatic selection** now waits for OneOS to confirm that `/dev/gunyah`, the runtime components and the guest files are present on an SM-S931 series phone. If the check is incomplete or unavailable, OneOS uses the configured Hosted XNU or iKernel engine. Other models keep their existing defaults. [OneOS change](https://github.com/akshaynexus/OneOS/commit/4fe0b42d65b750b6591c0b85f47ce9288771b972) · [App update](https://github.com/akshaynexus/OneiOS/commit/22d94e4682c21a4fb05bed4a1e4cc3e612378767)
+- **Manual choices take priority.** If you select Gunyah and a required file is missing, the runtime stops before shutting down One UI, names the missing component and explains how to proceed. First boot can still create `data.img`. If an existing data disk is invalid, restore a verified backup before switching. [Runtime checks](https://github.com/akshaynexus/OneiOS/commit/eb24106f12300d510f9233065d5d9f71cb09782f) · [Switch preflight](https://github.com/akshaynexus/OneiOS/commit/467b9812b8c9c6d20cb8e6a15d260c50eb39f448)
+
+### What you need for Gunyah
+
+The runtime includes the host components. You still need to build the iOS guest locally and run `oneios-tool build gunyah stage` to install the guest files under `/data/local/tmp/oneos-ios`. No Apple firmware is bundled. [Build and staging guide](https://github.com/akshaynexus/OneiOS/blob/v0.1.96/docs/gunyah.md#the-build-in-order)
+
+### Release builds
+
+- [APK content checks](https://github.com/akshaynexus/OneiOS/commit/2a2c220bccc8e5de8c9d0be020730c7e951cd6df) now scan entries in parallel and keep diagnostics in entry order. Set `JOBS` to limit concurrency.
+- [The release script](https://github.com/akshaynexus/OneiOS/commit/396c8e78b4c609675e8ecdd4a18f89fe921fc5e9) starts the APK build while preparing the host `oneios-tool` once for the runtime and SAPD kit. The Android CLI still builds separately.
+- This release reuses the [hosted kernel pins](https://github.com/akshaynexus/OneiOS/blob/v0.1.96/kernel/release-kernel.txt) for 24A446 and 24B156 and the Gunyah host bundle from v0.1.95. The host build inputs are unchanged.
+
+### Validation
+
+No automated test suites or phone boots were run for this release. The [earlier Galaxy S25 boot](https://github.com/akshaynexus/OneiOS/blob/v0.1.96/docs/s25.md) predates these changes.
+
+[All OneiOS changes](https://github.com/akshaynexus/OneiOS/compare/v0.1.95...v0.1.96) · [All OneOS changes](https://github.com/akshaynexus/OneOS/compare/73fcc6b9...4fe0b42d)
+
 ## v0.1.95
 
 **Update both the OneiOS 0.1.95 runtime and [OneOS 0.5.196](https://github.com/akshaynexus/OneOS/commit/73fcc6b919129ebecfb7d93f13c2b212676c3020) (version code 325)** to use Android takeover on phones that previously blocked it. This release also bundles the Galaxy S25 Gunyah host components and addresses GPU failures reported on the Galaxy Z Fold5 and A55.
@@ -1366,7 +1391,9 @@ fork may have downloaded it (the workflow refuses to: an asset with other bytes 
 ### Releasing from a build machine
 
 `scripts/release/release.sh` builds the same files on this machine and publishes them, without waiting for the
-runners. It runs three lanes in parallel, each with its log in `out/release-local/VERSION/logs/`:
+runners. Each enabled lane logs to `out/release-local/VERSION/logs/`. The APK lane starts while the release
+prepares the host `oneios-tool` once. The runtime and kit lanes reuse that executable. The runtime package still
+builds the separate Android version of the tool.
 - **runtime**: the Metal plug-in and the capture plug-in built from HEAD (`userland/metal/build.sh` with
   `METAL_OUT=out/release-local/VERSION/guest`, its work in `out/metal`; `userland/camera/build.sh`), then
   `oneios-tool build package` with them (`METAL_DIR`, `CAMERA_DIR`, `REQUIRE_METAL=1`) and the kernel pinned in
@@ -1374,10 +1401,12 @@ runners. It runs three lanes in parallel, each with its log in `out/release-loca
   package checks (drm2kgsl, `elf-check.sh`, the members, `check-phone-tool.sh`) and the bundle in runtime.json
   (its target and CDHashes are in `runtime.json`);
 - **apk**: `app/` as it is checked out, signed with the debug key below, then `check-apk.sh`, plus a check that
-  the APK's signer is that key and that it carries the tracker key ("The tracker key" below);
+  the APK's signer is that key and that it carries the tracker key ("The tracker key" below). The content scan
+  checks every entry across the available CPUs. Set `JOBS` to limit the scan and Gradle workers.
+- **kit**: builds and verifies the SAPD kit.
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
-When all three pass, it checks every `.sha256` and writes the notes: the changelog since the last `v` tag, see the top
+When all enabled lanes pass, it checks every `.sha256` and writes the changelog since the last `v` tag. See the top
 of this file. It then creates the release as a
 draft with every asset and makes it public, which creates the tag at HEAD. The tag's CI run sees the release
 already exists (plan job), so it builds and tests again and uploads nothing.

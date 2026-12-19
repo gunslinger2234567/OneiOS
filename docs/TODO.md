@@ -6,7 +6,7 @@ short: an item here has a one-line what and why, and points at the file or doc t
 
 ## After 0.1.99: open work (2026-12-19)
 
-Nothing new in 0.1.99 was booted on a phone. Release notes: [releases.md](releases.md).
+The owner ran 0.1.99 on the S24 Ultra on 2026-12-19: the microphone, share sheet and AirDrop still fail. Release notes: [releases.md](releases.md).
 
 ### Galaxy S23 stuck on the Apple logo with iKernel ([#414](https://github.com/akshaynexus/OneiOS/issues/414))
 
@@ -29,16 +29,28 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 
 ### Galaxy S24 Ultra ([#415](https://github.com/akshaynexus/OneiOS/issues/415))
 
-- [ ] AirDrop receives nothing: the Wonder radio hears almost no frames ([airdrop.md](airdrop.md)).
-- [ ] The share sheet hangs and iOS's watchdog ends Photos. The report has no iOS log: take one with
-  `oneios-tool phone pull-log` during the hang.
-- [ ] Boot the microphone fix (`2bcd9dc1`): Voice Memos, dictation and Siri. Proof lines: `ikernel: mic: audiomxd: pcm
-  opened` and `DigitalMic: published`.
+- [ ] AirDrop receives nothing: the Wonder radio hears almost no frames ([airdrop.md](airdrop.md)). In the report
+  (0.1.97, station on 5220 MHz) it heard 3 frames in 60 s while it sent 1586. One peer was `reachable` at -18 dBm, then
+  lost after 22 s, and the next two sessions heard none. The slot schedule in the log is the intended one, so check on
+  the phone whether the radio follows `SET_CHANNEL_SCHEDULE_REQ`: compare `oneios-tool phone wifi wonder --freq 5745`
+  with the session's `awdl: 60 s` line beside the same iPhone.
+- [ ] The share sheet hangs and iOS's watchdog ends Photos (twice in the report, 0.1.97). The cause is not known: that
+  log has no stack. The next runtime logs it: share from Photos, wait for the app to close, and read the lines after
+  `hangs, iOS's watchdog ends it` ([native-runtime.md](native-runtime.md), "An app that iOS's watchdog ends"). Fix what
+  the main thread waits for.
+- [ ] The microphone still does not record on 0.1.99 (the owner's S24 Ultra, 2026-12-19). Voice Memos starts and stops
+  at once. Siri now stays open but hears nothing, so `2bcd9dc1` did not fix it. The same driver without our volume
+  control records in Voice Memos on this iOS build upstream
+  ([iDroid #609](https://github.com/tiann/iDroid/pull/609)), so the missing control was not the cause. Read a 0.1.99 log
+  of one Voice Memos try, in this order:
+  - no `ikernel: mic: audiomxd: pcm opened`: iOS has no input; look at the FIFOs and the installed driver.
+  - `opened` but no `ikernel: mic: iOS started recording`: iOS refuses the route; read audiomxd and VoiceMemos with
+    `oneios-tool phone pull-log`.
+  - both lines: the capture helper; read `oneios-audio: microphone:` and its `mic PCM peak`.
 
 ### OneOS app ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
 
-- [ ] Run its new host tests. They compile with the app but were not run before 0.1.99:
-  `./gradlew :core:root:testDebugUnitTest :core:model:test` in `app/app-android`.
+- [x] Its new host tests pass (`:core:root:testDebugUnitTest :core:model:test :app:testFullDebugUnitTest`, 2026-12-19).
 - [ ] On a phone: a new install that picks iOS 27.3, and **Delete the old iOS 27.2.1 copy** after an update. The 72 GiB
   of free room the first one asks for is an estimate.
 

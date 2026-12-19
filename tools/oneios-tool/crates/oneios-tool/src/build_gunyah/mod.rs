@@ -25,9 +25,15 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod adt;
 mod crosvm;
-mod firmware;
+mod deps;
+mod disk;
+pub(crate) mod firmware;
 mod modules;
 mod policies;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod prepare;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod seed;
 mod stage;
 
 use std::env;
@@ -43,7 +49,8 @@ pub(crate) type Result<T> = std::result::Result<T, String>;
 const USAGE: &str = "usage: oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE]
                                 [--serial SERIAL] [--data-gb N] [--force] COMPONENT...
   COMPONENT: host (crosvm edk2 host-mods hugepage), crosvm, edk2, host-mods, hugepage, loaders, policies, adt, disk,
-             stage, all (host loaders policies adt disk)
+             stage, kernel-seed, guest-kit (loaders kernel-seed), all (host loaders policies adt disk)
+  oneios-tool build gunyah prepare --runtime DIR [--source IPSW] [--stage DIR]
   --build      the iOS build (24A446)
   --images     the image set (out/image-gunyah/BUILD): os.img, systemos.img, app.img, data.seed, manifest.json, trust/
   --kernel-kc  the prelinked native-VM kernel (out/kernel-native-vm/BUILD/kernel.kc)
@@ -151,10 +158,33 @@ pub(crate) const PINS: &[Pin] = &[
 ];
 /// edk2-gunyah's edk2 submodule at its pin.
 pub(crate) const EDK2_SUBMODULE: &str = "b7a715f7c03c45c6b4575bf88596bfd79658b8ce";
-/// The Android DDK container of the GKI 6.6 modules (Cris's GH_HUGEPAGE_KMI and DDK_IMAGE_DIGEST).
-pub(crate) const DDK_KMI: &str = "android15-6.6";
-pub(crate) const DDK_IMAGE: &str =
-    "ghcr.io/ylarod/ddk-min:android15-6.6@sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2";
+/// One Android kernel branch the host modules are built for, and its pinned Android DDK container.
+pub(crate) struct Ddk {
+    /// The branch, as `uname -r` starts and as the session script names the modules.
+    pub(crate) gki: &'static str,
+    pub(crate) kmi: &'static str,
+    pub(crate) image: &'static str,
+}
+
+/// 6.6 is the Galaxy S25's (Cris's GH_HUGEPAGE_KMI and DDK_IMAGE_DIGEST). 6.1 and 6.12 are built from the same pinned
+/// sources and were not booted.
+pub(crate) const DDKS: [Ddk; 3] = [
+    Ddk {
+        gki: "6.6",
+        kmi: "android15-6.6",
+        image: "ghcr.io/ylarod/ddk-min:android15-6.6@sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2",
+    },
+    Ddk {
+        gki: "6.1",
+        kmi: "android14-6.1",
+        image: "ghcr.io/ylarod/ddk-min:android14-6.1@sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3",
+    },
+    Ddk {
+        gki: "6.12",
+        kmi: "android16-6.12",
+        image: "ghcr.io/ylarod/ddk-min:android16-6.12@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee",
+    },
+];
 
 pub(crate) fn pin(name: &str) -> Pin {
     *PINS.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no Gunyah pin {name}"))
@@ -167,6 +197,7 @@ enum Component {
     HostMods,
     Hugepage,
     Loaders,
+    KernelSeed,
     Policies,
     Adt,
     Disk,
@@ -177,12 +208,14 @@ fn components(word: &str) -> Option<&'static [Component]> {
     use Component::*;
     Some(match word {
         "host" => &[Crosvm, Edk2, HostMods, Hugepage],
+        "guest-kit" => &[Loaders, KernelSeed],
         "all" => &[Crosvm, Edk2, HostMods, Hugepage, Loaders, Policies, Adt, Disk],
         "crosvm" => &[Crosvm],
         "edk2" => &[Edk2],
         "host-mods" => &[HostMods],
         "hugepage" => &[Hugepage],
         "loaders" => &[Loaders],
+        "kernel-seed" => &[KernelSeed],
         "policies" => &[Policies],
         "adt" => &[Adt],
         "disk" => &[Disk],
@@ -418,7 +451,11 @@ fn workers() -> usize {
     if job::jobs_given() {
         job::jobs()
     } else {
-        std::thread::available_parallelism().map_or(1, usize::from)
+        std::env::var("JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
     }
 }
 
@@ -429,6 +466,10 @@ fn execute(ctx: &Ctx, component: Component) -> Result<()> {
         Component::HostMods => modules::host_mods(ctx),
         Component::Hugepage => modules::hugepage(ctx),
         Component::Loaders => firmware::loaders(ctx),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Component::KernelSeed => seed::build(ctx),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Component::KernelSeed => Err("build gunyah kernel-seed requires a Linux build host".to_owned()),
         Component::Policies => policies::build(ctx),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Component::Adt => adt::build(ctx),
@@ -437,6 +478,70 @@ fn execute(ctx: &Ctx, component: Component) -> Result<()> {
         Component::Disk => firmware::disk(ctx),
         Component::Stage => stage::push(ctx),
     }
+}
+
+/// Only these groups are known to have disjoint source, build, and output
+/// directories. Each child also has its own build-progress state.
+fn build_independent(ctx: &Ctx, names: &[&str]) -> Result<()> {
+    let tool = env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
+    use crate::build_progress::Mode;
+    let progress = match crate::build_progress::mode() {
+        Mode::Json => "json",
+        Mode::Off => "off",
+        Mode::Text | Mode::Bars => "text",
+    };
+    for wave in names.chunks(ctx.jobs) {
+        let results = std::thread::scope(|scope| {
+            wave.iter()
+                .enumerate()
+                .map(|(i, &name)| {
+                    let tool = &tool;
+                    scope.spawn(move || {
+                        let jobs = (ctx.jobs / wave.len() + usize::from(i < ctx.jobs % wave.len())).to_string();
+                        let mut command = Command::new(tool);
+                        command
+                            .current_dir(&ctx.root)
+                            .args(["build", "--progress", progress, "gunyah", name, "--build", &ctx.build])
+                            .arg("--images")
+                            .arg(&ctx.images)
+                            .arg("--kernel-kc")
+                            .arg(&ctx.kernel_kc)
+                            .arg("--addon")
+                            .arg(&ctx.addon)
+                            .env("ONEIOS_GUNYAH_OUT", &ctx.out)
+                            .env("JOBS", &jobs)
+                            .env("CARGO_BUILD_JOBS", &jobs)
+                            .env("RAYON_NUM_THREADS", &jobs);
+                        if ctx.force {
+                            command.arg("--force");
+                        }
+                        checked(&mut command, &format!("Gunyah {name}"))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_else(|_| Err("Gunyah build worker panicked".into())))
+                .collect::<Vec<_>>()
+        });
+        for result in results {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_build_dependencies(host: bool, loaders: bool, seed: bool) -> Result<()> {
+    let components: Vec<_> = [
+        host.then_some(Component::Crosvm),
+        host.then_some(Component::Edk2),
+        host.then_some(Component::HostMods),
+        loaders.then_some(Component::Loaders),
+        seed.then_some(Component::KernelSeed),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    deps::ensure(&components)
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -504,6 +609,10 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build gunyah: --build {build}: not an iOS build");
         return 2;
     }
+    if let Err(error) = deps::ensure(&chosen) {
+        eprintln!("build gunyah: {error}");
+        return 1;
+    }
     let out = env::var_os("ONEIOS_GUNYAH_OUT").map(PathBuf::from).unwrap_or_else(|| root.join("out/gunyah"));
     let ctx = Ctx {
         root: root.to_path_buf(),
@@ -517,6 +626,15 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         force,
         jobs: workers(),
     };
+    if ctx.jobs > 1 && args.first().is_some_and(|arg| arg == "host") && chosen == components("host").unwrap() {
+        return match build_independent(&ctx, &["crosvm", "edk2", "host-mods", "hugepage"]) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("build gunyah: {error}");
+                1
+            }
+        };
+    }
     for component in chosen {
         if let Err(error) = execute(&ctx, component) {
             eprintln!("build gunyah: {error}");
@@ -524,6 +642,23 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+pub(crate) fn prepare(args: &[String]) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = prepare::run(args);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let result: Result<()> = Err({
+        let _ = args;
+        "build gunyah prepare requires Android or Linux".to_owned()
+    });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("gunyah prepare failed: {error}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]

@@ -185,8 +185,9 @@ struct Proc {
 struct Table {
     lock: shm::Lock,
     display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
-    events: AtomicU32,       // bumped on every exec, fork and exit (EVFILT_PROC)
-    slots: [*mut c_void; 8], // shared kernel objects other modules keep (by name below)
+    backboard_input: AtomicU32, // 1 once backboardd opened a HID service
+    events: AtomicU32,          // bumped on every exec, fork and exit (EVFILT_PROC)
+    slots: [*mut c_void; 8],    // shared kernel objects other modules keep (by name below)
     next_pid: i32,
     pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
@@ -729,6 +730,12 @@ pub fn self_pid() -> i32 {
     unsafe { (*self_ptr()).pid }
 }
 
+/// This process's p_comm (the executable's name, cut at 16 bytes, NUL-terminated).
+pub fn self_comm() -> [u8; 17] {
+    // SAFETY: init_first initialized g and self_ptr().
+    unsafe { (*self_ptr()).comm }
+}
+
 /// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
 /// process's counters. False if there is no such process.
 pub fn events_word() -> &'static AtomicU32 {
@@ -1026,6 +1033,12 @@ impl DisplayStart {
         Some(self.0.load(Ordering::Acquire) == Self::READY)
     }
 
+    /// After a timed-out `wait_once`, by the same client: one more bounded wait.
+    fn wait_again(&self, timeout_ns: i64) -> bool {
+        shm::wait(&self.0, Self::CLAIMED, timeout_ns, None);
+        self.0.load(Ordering::Acquire) == Self::READY
+    }
+
     fn ready(&self) {
         if self.0.swap(Self::READY, Ordering::AcqRel) == Self::CLAIMED {
             shm::futex_wake_one(&self.0);
@@ -1037,6 +1050,56 @@ pub(crate) fn backboard_swaps_started() {
     // SAFETY: the swap worker runs after init_first. The table is shared across fork.
     for start in unsafe { &(*table_ptr()).display_starts } {
         start.ready();
+    }
+}
+
+/// backboardd opened one of the HID services: its event system runs, so it is past its early start-up.
+pub(crate) fn backboard_input_started() {
+    // SAFETY: the registry is served after init_first. The table is shared across fork.
+    unsafe { (*table_ptr()).backboard_input.store(1, Ordering::Release) };
+}
+
+/// The live guest process `name` (an executable's file name): its guest and host pids.
+fn live_program(name: &[u8]) -> Option<(i32, libc::pid_t)> {
+    let t = table_ptr();
+    // SAFETY: the lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        (0..kMaxProcs).map(|k| addr_of_mut!((*t).procs[k])).find_map(|p| {
+            let live = (*p).used && !(*p).exited && (*p).host_pid > 0;
+            (live && is_program_base(cbuf(&(*p).path).to_bytes(), name)).then(|| ((*p).pid, (*p).host_pid))
+        })
+    }
+}
+
+/// A backboardd with no frame after `DISPLAY_CLIENTS`' wait that has not even opened the HID services (about 1 s
+/// after its start on a healthy boot) hangs, and SpringBoard, audiomxd and bluetoothd wait for it behind the Apple
+/// logo (issue 414, Galaxy S23). Log its threads' stacks and end it as iOS's watchdog does, so launchd starts
+/// another. The caller runs this at most once per session. True: it was ended.
+fn restart_hung_backboard() -> bool {
+    // SAFETY: init_first allocated the process table before this child forked.
+    if unsafe { (*table_ptr()).backboard_input.load(Ordering::Acquire) } != 0 {
+        return false;
+    }
+    let Some((pid, host)) = live_program(b"backboardd") else {
+        logf!("ikernel: backboardd: no HID services opened and no such process");
+        return false;
+    };
+    logf!("ikernel: backboardd pid %d hangs before it opened the HID services: its stacks, then a restart", pid);
+    // A fault signal sent by kill(2) makes the handler (signals.rs) log every waiting guest thread and the recent
+    // kevents. It resets the disposition and returns, so the process is ended here.
+    // SAFETY: plain kill(2) to the guest's host pid, then a bounded wait for its log lines.
+    unsafe {
+        libc::kill(host, libc::SIGSEGV);
+        libc::usleep(500_000);
+    }
+    match send_kill(pid, Some(host), KillRequest::signal()) {
+        Ok(()) => true,
+        Err(e) => {
+            // ESRCH: the signal above already ended it.
+            logf!("ikernel: backboardd pid %d: kill: errno %d", pid, e);
+            e == d::ESRCH_
+        }
     }
 }
 
@@ -1058,6 +1121,11 @@ fn wait_for_backboard(path: &CStr) {
             client.name.as_ptr(),
             if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
         );
+        // chronod has the longest wait. After a restart it waits for the new backboardd as it did for the first.
+        if !ready && client.name == c"chronod" && restart_hung_backboard() {
+            let ready = start.wait_again(client.timeout_ns);
+            logf!("ikernel: backboardd restart: %s", if ready { c"swaps ready" } else { c"no swap" }.as_ptr());
+        }
     }
 }
 
@@ -3075,7 +3143,15 @@ pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64) -
 pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     let t = table_ptr();
     let gpid = a[0] as i32;
-    let sig = darwin_signal_to_linux(a[1] as c_int);
+    let dsig = a[1] as c_int;
+    // Signal numbers are 0..31. Anything else is refused before the target is looked at, so
+    // a missing process with a bad number is EINVAL, and no number outside the guest's range
+    // (a real-time signal, or the kernel's own suspend signal) reaches the host
+    // (iDroid #3246).
+    if dsig as u32 >= 32 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let sig = darwin_signal_to_linux(dsig);
     if gpid == -1 {
         ilog!(kMissing, "kill to all processes (-1)");
         return Sys::ok(0);
@@ -3263,6 +3339,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kill_refuses_signal_numbers_outside_the_guest_range() {
+        // iDroid #3246: the number is checked before the target, so even a missing process
+        // reports EINVAL, and no real-time or host-only signal reaches the host.
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        for sig in [32u64, 33, 64, u64::from(u32::MAX), u64::MAX] {
+            assert_eq!(kill(&mut ctx, &[0x7fff_fff0, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
+            assert_eq!(kill(&mut ctx, &[(-1i32) as u64, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
+        }
+    }
+
+    #[test]
     fn webkit_helpers_follow_restartable_extensions_and_respect_return_reserve() {
         for helper in ["WebContent", "Networking", "GPU"] {
             let path = format!(
@@ -3393,7 +3480,9 @@ mod tests {
         let headless = DisplayStart::default();
         assert_eq!(headless.wait_once(0), Some(false));
         assert_eq!(headless.wait_once(0), None);
+        assert!(!headless.wait_again(0));
         headless.ready();
+        assert!(headless.wait_again(0));
         assert_eq!(headless.wait_once(0), None);
     }
 

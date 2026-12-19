@@ -44,11 +44,14 @@ const DEFAULT_PARTS: [GuestPart; 10] = [
 
 const SHADER_TESTS: [&str; 4] = ["metaltri", "metalsurf", "metalblur", "metalfetch"];
 
-const INSTALLER_HEADERS: [&str; 4] = [
+const INSTALLER_HEADERS: [&str; 7] = [
     "guest/installer/adhoc_sign.h",
+    "guest/installer/clipboard_restore.h",
     "guest/installer/install_registration.h",
     "guest/installer/install_transaction.h",
+    "guest/installer/jb_sync.h",
     "guest/installer/network_check.h",
+    "guest/installer/pkg_spawn.h",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -163,6 +166,21 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
     // the two-device --src layout as well as the current port-aware one.
     let multiport = source.contains("  CFStringRef unique;");
+    // iDroid #2746 links guest/camera/encoder.m, which opens /dev/idroid-camera-encoder.
+    // The Rust iKernel has no such device, so the camera unit leaves the encoder out.
+    let encoder_hook = "extern bool cameraEncoderStarting(void);";
+    let without_encoder;
+    let source = if source.contains(encoder_hook) {
+        without_encoder = replace_once(
+            source,
+            encoder_hook,
+            "static bool cameraEncoderStarting(void) { return false; }",
+            "camera encoder startup hook",
+        )?;
+        without_encoder.as_str()
+    } else {
+        source
+    };
     let mut out = replace_once(
         source,
         "#import <Foundation/Foundation.h>",
@@ -891,15 +909,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     if multiport {
         out = replace_once(
             &out,
-            "  NSDictionary *props = state->properties;\n  NSMutableArray *outputs = [NSMutableArray array];",
+            "  bool hasStillOutput;\n  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {",
             r#"  // Fig starts even the two rear ports whose StreamingOutputsEnabled is false.
   // The group has one transport. Opening a standby socket would preempt its primary.
   if (state->standbyPort) {
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
-  NSDictionary *props = state->properties;
-  NSMutableArray *outputs = [NSMutableArray array];"#,
+  bool hasStillOutput;
+  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {"#,
             "single rear group transport",
         )?;
         out = replace_once(
@@ -940,16 +958,40 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &concat!(
             "    int64_t first = 0;\n",
             "    CMTime base = kCMTimeInvalid;\n",
-            "    while (buf) {\n",
+            "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
+            "    // Bound the backlog without limiting individual still requests.\n",
+            "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+            "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
+            "    // Allow up to 400 ms more at 30 fps, including the first replies after setup.\n",
+            "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
+            "    int drainFrames = 0;\n",
+            "    while (buf && active) {\n",
             "      uint8_t tag = 0;\n",
             "      if (!read_all(fd, &tag, 1) || tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
             "      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
-            "      pthread_mutex_lock(&state->lock);\n",
-            "      active = (state->session == session && state->control != 0);\n",
-            "      pthread_mutex_unlock(&state->lock);\n",
-            "      if (!active) break;\n",
             "      @autoreleasepool {\n",
+            "        NSArray *previous = nil;\n",
+            "        pthread_mutex_lock(&state->lock);\n",
+            "        active = (state->session == session && state->control != 0);\n",
+            "        if (active && (!outputs || state->outputsChanged)) {\n",
+            "          previous = outputs;\n",
+            "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
+            "          state->outputsChanged = false;\n",
+            "        }\n",
+            "        pthread_mutex_unlock(&state->lock);\n",
+            "        [previous release];\n",
+            "        if (!active) break;\n",
+            "        NSDictionary *limits = captureLimits;\n",
+            "        if (tag == 0) {\n",
+            "          if (cameraEncoderStarting()) {\n",
+            "            drainFrames = 3;\n",
+            "            limits = startupLimits;\n",
+            "          } else if (drainFrames) {\n",
+            "            --drainFrames;\n",
+            "            limits = startupLimits;\n",
+            "          }\n",
+            "        }\n",
             "        for (NSDictionary *output in outputs) {\n",
             "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
             "          if (still != (tag == 1))\n",
@@ -957,9 +999,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
             "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
             "          CVPixelBufferRef pixel = NULL;\n",
-            "          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))\n",
-            "            break;\n",
-            "          if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+            "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
+            "            continue;  // a busy pool must not starve the other consumers\n",
+            "          OSType format = CVPixelBufferGetPixelFormatType(pixel);\n",
+            "          if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
+            "               format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
+            "              !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
@@ -980,6 +1026,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          if (output == outputs.firstObject)\n",
             "            count++;\n",
             "          CVPixelBufferRelease(pixel);\n",
+            "          // A handler can stop its own stream without waiting for the pump.\n",
+            "          if (output != outputs.lastObject) {\n",
+            "            pthread_mutex_lock(&state->lock);\n",
+            "            active = state->session == session && state->control != 0;\n",
+            "            pthread_mutex_unlock(&state->lock);\n",
+            "            if (!active) break;\n",
+            "          }\n",
             "        }\n",
             "      }\n",
             "    }"
@@ -996,7 +1049,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    NSDictionary *crop[2] = {nil, nil};\n",
             "    float cropZoom[2] = {0, 0};\n",
             "    uint32_t captureID = 0;\n",
-            "    while (buf) {\n",
+            "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
+            "    // Bound the backlog without limiting individual still requests.\n",
+            "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+            "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
+            "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
+            "    int drainFrames = 0;\n",
+            "    while (buf && active) {\n",
             "      uint8_t tag = 0;\n",
             "      if (!read_all(fd, &tag, 1)) break;\n",
             "      if (tag == 2) {\n",
@@ -1028,8 +1087,17 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      if (tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
             "      if (!sensor && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
+            "      NSArray *previous = nil;\n",
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
+            "      // Fig can enable a video-data output or swap a pool while preview runs.\n",
+            "      if (active && (!outputs || state->outputsChanged)) {\n",
+            "        previous = outputs;\n",
+            "        @autoreleasepool {\n",
+            "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
+            "        }\n",
+            "        state->outputsChanged = false;\n",
+            "      }\n",
             "      uint32_t feedback = state->previewFeedback;\n",
             "      int frameFocusPosition = (feedback & 0x100) ? (int)(feedback & 255) :\n",
             "          (state->hasFocusPosition ? (int)lroundf(state->focusPosition * 255.0f) : -1);\n",
@@ -1039,6 +1107,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      float frameZoom = fmaxf(1.0f, state->zoomFactor);\n",
             "      uint8_t frameRole = state->feedbackRole ?: state->role;\n",
             "      pthread_mutex_unlock(&state->lock);\n",
+            "      [previous release];\n",
             "      if (!active) break;\n",
             "      @autoreleasepool {\n",
             "        NSData *mosaic = nil;\n",
@@ -1064,6 +1133,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          pts = CMTimeAdd(lastPts[tag], CMTimeMake(1, 1000000000));\n",
             "        }\n",
             "        lastPts[tag] = pts;\n",
+            "        NSDictionary *limits = captureLimits;\n",
+            "        if (tag == 0) {\n",
+            "          if (cameraEncoderStarting()) {\n",
+            "            drainFrames = 3;\n",
+            "            limits = startupLimits;\n",
+            "          } else if (drainFrames) {\n",
+            "            --drainFrames;\n",
+            "            limits = startupLimits;\n",
+            "          }\n",
+            "        }\n",
             "        for (NSDictionary *output in outputs) {\n",
             "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
             "          if (still != (tag == 1))\n",
@@ -1071,8 +1150,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
             "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
             "          CVPixelBufferRef pixel = NULL;\n",
-            "          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))\n",
-            "            continue;\n",
+            "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+            "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
+            "            continue;  // a busy pool must not starve the other consumers\n",
             "          if (mosaic) {\n",
             "            uint8_t rendered = 0;\n",
             "            if (hasDNG) rendered = oneios_system_render(mosaic, sensorMetadata, pixel);\n",
@@ -1084,7 +1164,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "            if (state->session == session && state->control) oneios_send_u8_ctrl(fd, 0x24u, rendered);\n",
             "            pthread_mutex_unlock(&state->lock);\n",
             "            if (!rendered) { CVPixelBufferRelease(pixel); continue; }\n",
-            "          } else if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "          } else if ((CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
+            "                      CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
+            "                     !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
@@ -1140,6 +1222,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          if (output == outputs.firstObject)\n",
             "            count++;\n",
             "          CVPixelBufferRelease(pixel);\n",
+            "          // A handler can stop its own stream without waiting for the pump.\n",
+            "          if (output != outputs.lastObject) {\n",
+            "            pthread_mutex_lock(&state->lock);\n",
+            "            active = state->session == session && state->control != 0;\n",
+            "            pthread_mutex_unlock(&state->lock);\n",
+            "            if (!active) break;\n",
+            "          }\n",
             "        }\n",
             "      }\n",
             "    }\n",
@@ -2236,6 +2325,140 @@ static UInt64 gStoppedHostTime[kDeviceCount];  // final client's stop, guarded b
     replace_once(&source, "*outSeed = 1;", "*outSeed = gClockSeed[i];", "audio clock seed")
 }
 
+/// `DigitalMic`'s input volume: the samples' gain and the scalar/decibel conversions. C of its own, so that the host
+/// tests can compile it without Apple's headers.
+const MIC_GAIN_C: &str = r#"
+// OneiOS: DigitalMic's input volume. VirtualAudio reads the input scope's volume range when a device appears
+// ("Device Mic does not support hardware volume range property [inpt/0]") and drops the controls of one without,
+// so nothing ever starts its IO. 0 dB is unity: a guest that never sets it changes nothing.
+#define kMicMinDB (-64.0f)
+static _Atomic float gMicScalar = 1.0f;
+
+static float mic_clamp(float s) { return s > 0.0f ? (s < 1.0f ? s : 1.0f) : 0.0f; }
+static float mic_db(float s) { return kMicMinDB * (1.0f - mic_clamp(s)); }
+static float mic_scalar(float db) { return mic_clamp(1.0f - db / kMicMinDB); }
+static void mic_gain(int16_t* pcm, size_t samples) {
+  const float s = atomic_load_explicit(&gMicScalar, memory_order_relaxed);
+  if (s >= 1.0f) return;
+  const float gain = s <= 0.0f ? 0.0f : powf(10.0f, mic_db(s) / 20.0f);
+  for (size_t i = 0; i < samples; ++i) pcm[i] = (int16_t)((float)pcm[i] * gain);
+}
+"#;
+
+/// Gives `DigitalMic` the input volume control and the settable data source that iOS's recording route needs, and says
+/// in both logs whether the microphone is there.
+fn patch_audio_mic(source: &str) -> Result<String> {
+    let mut out = source.to_owned();
+    let edits: &[(&str, &str, &str)] = &[
+        ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};"),
+        ("mic headers", "#include <stdatomic.h>\n", "#include <math.h>\n#include <stdatomic.h>\n"),
+        (
+            "mic volume scope",
+            "object == kObjInput || object == kObjMic || object == kObjSource;",
+            "object == kObjInput || object == kObjMic || object == kObjSource || object == kObjMicVolume;",
+        ),
+        (
+            "mic owned objects",
+            "children[] = {kObjMic, kObjSource};\n            return put_array(children, present ? 2 : 0,",
+            "children[] = {kObjMic, kObjSource, kObjMicVolume};\n            return put_array(children, present ? 3 : 0,",
+        ),
+        (
+            "mic control list",
+            "static const AudioObjectID source = kObjSource;\n          return put_array(&source, input && present,",
+            "static const AudioObjectID controls[] = {kObjSource, kObjMicVolume};\n          return put_array(controls, input && present ? 2 : 0,",
+        ),
+        (
+            "mic volume properties",
+            "    case kObjSource:\n      switch (a->mSelector) {",
+            r#"    case kObjMicVolume:
+      switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioLevelControlClassID);
+        case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioVolumeControlClassID);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjInput);
+        case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioControlPropertyScope: PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeInput);
+        case kAudioControlPropertyElement: PUT(AudioObjectPropertyElement, 0);
+        case kAudioLevelControlPropertyScalarValue: PUT(Float32, atomic_load(&gMicScalar));
+        case kAudioLevelControlPropertyDecibelValue: PUT(Float32, mic_db(atomic_load(&gMicScalar)));
+        case kAudioLevelControlPropertyDecibelRange: {
+          static const AudioValueRange kRange = {kMicMinDB, 0};
+          PUT(AudioValueRange, kRange);
+        }
+        case kAudioLevelControlPropertyConvertScalarToDecibels:
+        case kAudioLevelControlPropertyConvertDecibelsToScalar:
+          *outSize = sizeof(Float32);
+          if (out) {
+            if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            const Float32 v = *(const Float32*)out;
+            *(Float32*)out =
+                a->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ? mic_db(v) : mic_scalar(v);
+          }
+          return kAudioHardwareNoError;
+      }
+      break;
+    case kObjSource:
+      switch (a->mSelector) {"#,
+        ),
+        (
+            "mic settable",
+            "  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;\n",
+            r#"  if ((object == kObjInput || object == kObjMic || object == kObjSource || object == kObjMicVolume) && !mic_available())
+    return false;
+  if (object == kObjMicVolume)
+    return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
+  if (object == kObjSource) return selector == kAudioSelectorControlPropertyCurrentItem;
+"#,
+        ),
+        (
+            "mic set property",
+            "    case kAudioStreamPropertyIsActive:\n      return kAudioHardwareNoError;\n#if IDROID_AUDIO_MAC\n",
+            r#"    case kAudioStreamPropertyIsActive:
+      return kAudioHardwareNoError;
+#if !IDROID_AUDIO_MAC
+    case kAudioSelectorControlPropertyCurrentItem:  // one data source, "Bottom"
+      if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+      return *(const UInt32*)inData == 1 ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
+    case kAudioLevelControlPropertyScalarValue:
+    case kAudioLevelControlPropertyDecibelValue: {
+      if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+      const Float32 raw = *(const Float32*)inData;
+      const float v = address->mSelector == kAudioLevelControlPropertyScalarValue ? mic_clamp(raw) : mic_scalar(raw);
+      if (atomic_exchange(&gMicScalar, v) != v && gHost) {
+        static const AudioObjectPropertyAddress changed[2] = {
+            {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+            {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        };
+        gHost->PropertiesChanged(gHost, kObjMicVolume, 2, changed);
+        os_log(gLog, "DigitalMic: input volume %.2f (%.1f dB)", v, mic_db(v));
+      }
+      return kAudioHardwareNoError;
+    }
+#endif
+#if IDROID_AUDIO_MAC
+"#,
+        ),
+        (
+            "mic samples",
+            "      read(gMic, mainBuffer, size);\n",
+            "      const ssize_t got = read(gMic, mainBuffer, size);\n      if (got > 0) mic_gain((int16_t*)mainBuffer, (size_t)got / sizeof(int16_t));\n",
+        ),
+        (
+            "mic open report",
+            "      close(gMic);\n      gMic = -1;\n    }\n  }\n#endif\n",
+            "      close(gMic);\n      gMic = -1;\n    }\n  }\n  if (mic_available()) os_log(gLog, \"DigitalMic: published\");\n  else os_log_error(gLog, \"DigitalMic: no microphone from the host: %{public}s\", strerror(errno));\n#endif\n",
+        ),
+        (
+            "mic gain helper",
+            "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n",
+            concat!("static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n", "@MIC_GAIN@"),
+        ),
+    ];
+    for (what, from, to) in edits {
+        out = replace_once(&out, from, &to.replace("@MIC_GAIN@", MIC_GAIN_C), what)?;
+    }
+    Ok(out)
+}
+
 // Keep the pinned helper's UDP server and lease reader. Only stock mDNSResponder
 // can serve the full scoped DNS-SD API, including results from its multicast cache.
 fn patch_dns_bridge(src: &str) -> Result<String> {
@@ -2245,7 +2468,7 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
         return Err("unexpected iDroid DNS transports".into());
     }
     let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
-    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store)") {
+    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store") {
         return Err("unexpected iDroid DNS publisher".into());
     }
     // Drop the obsolete two-transport description while retaining the license and includes.
@@ -2256,14 +2479,28 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
         }
         None => headers.to_owned(),
     };
+    // iDroid #3358 moved the recheck period out of the UDP part. lease.inc still uses it.
+    let recheck = if udp.contains("enum { kRecheckSeconds") { "" } else { "enum { kRecheckSeconds = 10 };\n" };
     let mut out = format!(
         r#"{headers}#include <strings.h>
 
 static int serve_queries(void);
 static void publish_service(void);
+{recheck}
+static void start_udp(void* unused) {{
+  (void)unused;
+  // en0's service names this daemon's server, so only once the server is there.
+  if (serve_queries()) {{
+    publish_service();
+    return;
+  }}
+  // iDroid #2565: retry a transient bind failure instead of leaving no resolver.
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, kRecheckSeconds * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), NULL, start_udp);
+}}
+
 int main(void) {{
-  if (!serve_queries()) return 1;
-  publish_service();
+  start_udp(NULL);
   dispatch_main();
 }}
 
@@ -2324,6 +2561,17 @@ enum {{ kDnsHeader{udp}"#
         r#"if_nametoindex(lease->cellular ? "pdp_ip0" : "en0")"#,
         "DNS gateway",
     )?;
+    // iDroid #2317 publishes the host's IPv4 resolvers from net.idroid.dns4. The Rust
+    // iKernel has no such sysctl, and lease.inc publishes the loopback bridge alone.
+    for (start, end) in [
+        ("struct DnsServers {", "// 1 for a complete lease"),
+        ("static CFArrayRef server_addresses(", "static CFDictionaryRef dictionary("),
+    ] {
+        if let Some(from) = out.find(start) {
+            let to = out[from..].find(end).ok_or("missing end of an unused iDroid DNS helper")?;
+            out.replace_range(from..from + to, "");
+        }
+    }
     out.push_str(include_str!("../../../../../userland/ikernel-dns/lease.inc"));
     Ok(out)
 }
@@ -2342,7 +2590,7 @@ fn prepare_dns_bridge(cache: &Path, src: &Path) -> Result<PathBuf> {
 
 fn prepare_audio_driver(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let patched = patch_audio_driver(&raw)?;
+    let patched = patch_audio_mic(&patch_audio_driver(&raw)?)?;
     let dir = cache.join("guest/audio");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dst = dir.join("idroid_audio.c");
@@ -2361,6 +2609,15 @@ fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     }
     if fs::read_to_string(&dst).ok().as_deref() != Some(patched.as_str()) {
         fs::write(&dst, &patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    // Since iDroid #2746 the provider includes the CMBaseObject layout from base.h.
+    let header = src.with_file_name("base.h");
+    if header.is_file() {
+        let copy = dst.with_file_name("base.h");
+        let bytes = fs::read(&header).map_err(|e| format!("{}: {e}", header.display()))?;
+        if fs::read(&copy).ok().as_deref() != Some(bytes.as_slice()) {
+            fs::write(&copy, &bytes).map_err(|e| format!("{}: {e}", copy.display()))?;
+        }
     }
     Ok(dst)
 }
@@ -2441,7 +2698,9 @@ pub(crate) fn plan_units(
                     cache_key: "camera".into(),
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
-                    extra_inputs: vec![upstream_provider],
+                    extra_inputs: std::iter::once(upstream_provider.clone())
+                        .chain(Some(upstream_provider.with_file_name("base.h")).filter(|h| h.is_file()))
+                        .collect(),
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/System/Library/MediaCapture/ISP.mediacapture"),
@@ -3274,6 +3533,36 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
 
+    fn audio_source() -> String {
+        [AUDIO_FIXTURE, MIC_FIXTURE].concat()
+    }
+
+    // The lines of the pinned driver that `patch_audio_mic` edits.
+    const MIC_FIXTURE: &str = r#"
+#include <stdatomic.h>
+enum {
+  kObjMic, kObjInput, kObjSource
+};
+static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
+  const bool input = object == kObjInput || object == kObjMic || object == kObjSource;
+    case kObjSource:
+      switch (a->mSelector) {
+            static const AudioObjectID children[] = {kObjMic, kObjSource};
+            return put_array(children, present ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+          static const AudioObjectID source = kObjSource;
+          return put_array(&source, input && present, sizeof(AudioObjectID), inSize, outSize, out);
+  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;
+    case kAudioStreamPropertyIsActive:
+      return kAudioHardwareNoError;
+#if IDROID_AUDIO_MAC
+      close(gMic);
+      gMic = -1;
+    }
+  }
+#endif
+      read(gMic, mainBuffer, size);
+"#;
+
     const AUDIO_FIXTURE: &str = r#"
 static int gSpeaker = -1;
 static void start(void) {
@@ -3446,7 +3735,7 @@ int main(void) {
 
     fn write_fixture_idroid(root: &Path) {
         for (rel, content) in [
-            ("guest/audio/idroid_audio.c", AUDIO_FIXTURE),
+            ("guest/audio/idroid_audio.c", audio_source().as_str()),
             (
                 "guest/audio/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string></dict></plist>",
@@ -3500,16 +3789,40 @@ int main(void) {
                     "      staleControl = state->control - 1;\n",
                     "    int64_t first = 0;\n",
                     "    CMTime base = kCMTimeInvalid;\n",
-                    "    while (buf) {\n",
+                    "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
+                    "    // Bound the backlog without limiting individual still requests.\n",
+                    "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+                    "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
+                    "    // Allow up to 400 ms more at 30 fps, including the first replies after setup.\n",
+                    "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
+                    "    int drainFrames = 0;\n",
+                    "    while (buf && active) {\n",
                     "      uint8_t tag = 0;\n",
                     "      if (!read_all(fd, &tag, 1) || tag > 1) break;\n",
                     "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
                     "      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
-                    "      pthread_mutex_lock(&state->lock);\n",
-                    "      active = (state->session == session && state->control != 0);\n",
-                    "      pthread_mutex_unlock(&state->lock);\n",
-                    "      if (!active) break;\n",
                     "      @autoreleasepool {\n",
+                    "        NSArray *previous = nil;\n",
+                    "        pthread_mutex_lock(&state->lock);\n",
+                    "        active = (state->session == session && state->control != 0);\n",
+                    "        if (active && (!outputs || state->outputsChanged)) {\n",
+                    "          previous = outputs;\n",
+                    "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
+                    "          state->outputsChanged = false;\n",
+                    "        }\n",
+                    "        pthread_mutex_unlock(&state->lock);\n",
+                    "        [previous release];\n",
+                    "        if (!active) break;\n",
+                    "        NSDictionary *limits = captureLimits;\n",
+                    "        if (tag == 0) {\n",
+                    "          if (cameraEncoderStarting()) {\n",
+                    "            drainFrames = 3;\n",
+                    "            limits = startupLimits;\n",
+                    "          } else if (drainFrames) {\n",
+                    "            --drainFrames;\n",
+                    "            limits = startupLimits;\n",
+                    "          }\n",
+                    "        }\n",
                     "        for (NSDictionary *output in outputs) {\n",
                     "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
                     "          if (still != (tag == 1))\n",
@@ -3517,9 +3830,13 @@ int main(void) {
                     "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
                     "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
                     "          CVPixelBufferRef pixel = NULL;\n",
-                    "          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))\n",
-                    "            break;\n",
-                    "          if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+                    "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+                    "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
+                    "            continue;  // a busy pool must not starve the other consumers\n",
+                    "          OSType format = CVPixelBufferGetPixelFormatType(pixel);\n",
+                    "          if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
+                    "               format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
+                    "              !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
                     "            CVPixelBufferRelease(pixel);\n",
                     "            continue;\n",
                     "          }\n",
@@ -3540,6 +3857,13 @@ int main(void) {
                     "          if (output == outputs.firstObject)\n",
                     "            count++;\n",
                     "          CVPixelBufferRelease(pixel);\n",
+                    "          // A handler can stop its own stream without waiting for the pump.\n",
+                    "          if (output != outputs.lastObject) {\n",
+                    "            pthread_mutex_lock(&state->lock);\n",
+                    "            active = state->session == session && state->control != 0;\n",
+                    "            pthread_mutex_unlock(&state->lock);\n",
+                    "            if (!active) break;\n",
+                    "          }\n",
                     "        }\n",
                     "      }\n",
                     "    }\n",
@@ -3847,8 +4171,11 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert!(app.entitlements.is_some());
         let audio = by_key("audio");
         assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
-        assert_eq!(fs::read_to_string(&audio.sources[0]).unwrap(), patch_audio_driver(AUDIO_FIXTURE).unwrap());
-        assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), AUDIO_FIXTURE);
+        assert_eq!(
+            fs::read_to_string(&audio.sources[0]).unwrap(),
+            patch_audio_mic(&patch_audio_driver(&audio_source()).unwrap()).unwrap()
+        );
+        assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), audio_source());
         assert_eq!(audio.expected_arch, "arm64e");
         assert_eq!(audio.target, "arm64e-apple-ios27.0");
         assert_eq!(audio.sign_id, "dev.idroid.audio");
@@ -4138,6 +4465,49 @@ int main(void) {
         let status = Command::new(&binary).current_dir(&dir).status().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(status.success());
+    }
+
+    #[test]
+    fn digital_mic_has_an_input_volume_range_and_unity_gain_by_default() {
+        let patched = patch_audio_mic(MIC_FIXTURE).unwrap();
+        for part in [
+            "children[] = {kObjMic, kObjSource, kObjMicVolume}",
+            "controls[] = {kObjSource, kObjMicVolume}",
+            "case kAudioLevelControlPropertyDecibelRange",
+            "PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeInput)",
+            "DigitalMic: published",
+        ] {
+            assert!(patched.contains(part), "{part}");
+        }
+        assert!(patch_audio_mic(AUDIO_FIXTURE).is_err());
+        let dir = std::env::temp_dir().join(format!("oneios-mic-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = [
+            "#include <assert.h>\n#include <math.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stddef.h>\n",
+            MIC_GAIN_C,
+            r#"
+int main(void) {
+  int16_t pcm[4] = {-32768, 32767, 1000, 0};
+  mic_gain(pcm, 4);
+  assert(pcm[0] == -32768 && pcm[1] == 32767 && pcm[2] == 1000);
+  assert(mic_db(1) == 0 && mic_db(0) == -64 && mic_scalar(-32) == 0.5f && mic_scalar(6) == 1 && mic_scalar(-99) == 0);
+  assert(mic_clamp(NAN) == 0);
+  atomic_store(&gMicScalar, mic_scalar(-6.0206f));
+  mic_gain(pcm, 4);
+  assert(pcm[0] < -16300 && pcm[0] > -16450 && pcm[2] >= 498 && pcm[2] <= 501);
+  atomic_store(&gMicScalar, 0.0f);
+  mic_gain(pcm, 4);
+  assert(!pcm[0] && !pcm[1] && !pcm[2]);
+}
+"#,
+        ]
+        .concat();
+        fs::write(dir.join("mic.c"), source).unwrap();
+        let built =
+            Command::new("cc").current_dir(&dir).args(["-std=c11", "mic.c", "-o", "mic", "-lm"]).status().unwrap();
+        let ran = built.success() && Command::new(dir.join("mic")).status().unwrap().success();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ran);
     }
 
     #[test]

@@ -77,6 +77,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | Config checks and repairs | | `oneios-tool conf lint FILE` reports line numbers and separates errors from warnings. A bare `native-cellular` is skipped by the session reader and rejected by strict `--config`. Both suggest `native-cellular=1` or `native-cellular=0`. An empty `native-cellular=` still fails startup. `oneios-tool conf fix FILE native-cellular=1` repairs an unambiguous broken line with that explicit choice, rechecks the whole file and keeps `FILE.bak`. Use `phone conf show\|push\|set\|unset\|clear` for the separate staged config. See [the command reference](../tools/oneios-tool/README.md). Host tests verified both readers and that pasted text on a malformed line without `=` stays out of the warning. This behavior has not been booted. |
 | `--width W --height H`, `--hz N` (or `width=`, `height=`, `hz=` in the image set's `xnuhost.conf`) | the display helper's report of the panel | the guest's display mode (section 2.8); for a PC run or another panel |
 | `--set panel-fallback=WxH[@HZ]` (or `panel-fallback=` in `xnuhost.conf`) | 1440x3120@120 | the mode assumed only where the panel cannot be read (no helper report in time, no DRM panel; a bench run): section 2.8 step 4. For a phone whose panel is not the S24 Ultra's: the Galaxy S25, A56 and A55 are 1080x2340@120 (`docs/s25.md`, `docs/a56.md`, `docs/a55.md`). A read panel still wins |
+| `--set panel-rotate=auto\|0\|90\|270` (or `panel-rotate=` in `xnuhost.conf`; 2026-12-19, issue 396) | `auto` (the host phone's; `270` on `galaxy-fold5`) | the clockwise turn of iOS's picture on a panel whose KMS mode is wider than tall (`docs/gpu.md`): a sideways foldable inner screen (the Fold5's 2176x1812 panel upright at 1812x2176) gets `270` (90 degrees counter-clockwise); a portrait mode (the cover screen, every slab phone) is never turned. `auto` takes the host phone's row, else no turn. xnuhost gives iOS the turned size (touch, pen and reports follow) and starts `ikernel-gpuhost --scanout-turn N`, which sets Reims' `rvg_android_set_panel_turn` before it creates the device. Fold5 default pending a phone boot |
 | `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames) |
 | `--set display-post=apart\|serial` (or in `xnuhost.conf`) | apart | serial: the display helper reads no frame until it has posted the last, the one loop before 2026-11-24 (section 2.8, docs/switches.md) |
 | `--set display-present=ahb\|window` (or in `xnuhost.conf`) | ahb | ahb: the display helper posts into write-only AHardwareBuffers on a child of its layer (no CPU cache maintenance of the whole buffer at each lock and post; it falls back to the window by itself when they cannot be had); window: it locks and posts the layer's window as before 2026-11-25 (section 2.8, docs/switches.md) |
@@ -1209,6 +1210,11 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   (no Qualcomm `core_ctl` on Exynos), and `galaxy-s25-ultra` also keeps `ONEIOS_CPU_ALL_P=1`. Explicit opt-out via
   `cpu-fast-first=0` / `cpu-pin-core-ctl=0` or `ONEIOS_CPU_FAST_FIRST=0` / `ONEIOS_CPU_PIN_CORE_CTL=0` overrides the
   device default cleanly.
+  When the host refuses a vCPU's placement mask (Qualcomm `core_ctl` has isolated that core: `EINVAL`), the vCPU
+  is placed on its cluster's whole mask instead: `cpu: vCPU N on host CPUs 0x..: ... -> placed on the cluster mask
+  0x.. instead`, and if that is refused too, on the CPUs of every vCPU of the plan (`... placed on the plan's CPUs
+  0x.. instead`). Each vCPU thread logs it; for the iOS threads (`tid != 0`) only the first one does (not confirmed
+  on the phone).
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with
@@ -2746,6 +2752,9 @@ launchd job that exits, crashes or is disabled (launchd writes those to logd, no
 backboardd and SpringBoard are spawned and when they exit; today the summary finds them by the first guest line
 that names them, and `oneios-tool ioslog` reads the job states from the Data store after the session.
 
+The Gunyah switch verifies the staged runtime and checks its separate guest folder before stopping
+One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah.md#on-phone-setup-with-the-guest-kit).
+
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
 On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in
@@ -2942,6 +2951,12 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The native speaker writer can start while the helper reads the Android volume index.
   A new START preserves pending MMAP recovery. See [Boot 46 audio](port-handoff/boot46-pcm.md).
   Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
+- The microphone (`mic_link.rs`, 2026-12-18): with the device readers, before ikernel starts, xnuhost makes
+  `mic-pcm.fifo` and `mic-demand.fifo` (0600) beside `ikernel-root`; ikernel gives them to audiomxd as
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. A request on the demand FIFO starts a second `bin/oneios-audio`
+  capture (5 ms mono periods), written as stereo S16LE with at most two iOS input cycles queued; 200 ms without a
+  request stops it. `ONEIOS_IKERNEL_MIC=0` makes no FIFOs (iOS then has no input);
+  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom. The FIFOs are removed at the end of the session.
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable

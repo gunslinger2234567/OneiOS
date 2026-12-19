@@ -19,11 +19,20 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
+### Local releases
+
+`oneios-tool release VERSION --build-only` builds and verifies the runtime, OneOS APK and SAPD kit, runs
+the host tests and writes linked release notes to `out/release-local/VERSION/`. The runtime includes Hosted
+XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
+for the optional guest seed. The same command without `--build-only` publishes; see
+[releasing from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
+The terminal shows live per-lane progress. Each lane also writes a log.
+
 ### Native Rust ikernel build (Alpha)
 
 `oneios-tool build ikernel [--out DIR]` builds the native Rust iOS runtime (`runtime/ikernel` -> `bin/ikernel`,
 `runtime/ikernel-gpuhost` -> `bin/ikernel-gpuhost`, GPL-3.0-or-later ports of `tiann/iDroid`) for Android ARM64 with
-the runtime's pinned NDK. Both `.github/workflows/release.yml` and `scripts/release/release.sh` now pass
+the runtime's pinned NDK. Both `.github/workflows/release.yml` and `oneios-tool release` now pass
 `--with-ikernel` to `oneios-tool build package`. The archive includes both iKernel programs, Reims, Turnip,
 the Vulkan shim and hooks, the signed guest graphics bundle, and licenses. `IKERNEL_DIR` can supply the
 complete prebuilt stack. The package build fails if a required file or matching graphics wire version is missing.
@@ -214,7 +223,12 @@ source archive, with a separate extraction for each target. Supply a local archi
 `out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
 See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
 
-## build gunyah: the Galaxy S25 Gunyah runtime's host side (2026-12-18)
+## build gunyah: Galaxy S25 host runtime and guest setup
+
+`oneios-tool build gunyah guest-kit` builds the reusable EFI loaders and native kernel seed. To include them
+through the complete builder, use `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`.
+On the phone, `oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` verifies the kit,
+downloads the pinned IPSW members, and assembles and stages a fresh guest. [Gunyah setup](../../docs/gunyah.md#on-phone-setup-with-the-guest-kit)
 
 `oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE] [--serial SERIAL]
 [--data-gb N] [--force] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's
@@ -225,7 +239,7 @@ See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
 |---|---|---|
 | `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
 | `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev |
-| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned DDK image) |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned 6.1, 6.6 and 6.12 DDK images) |
 | `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Docker |
 | `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
 | `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |
@@ -286,7 +300,7 @@ Exit status: 0; 1 for anything that stopped it (`build kit: WHY` on standard err
 beside the package lane) and takes `--package-version` as its version: it packs what the guest lane built into
 `out/sapd` and what the helpers lane built into `out/userland/helpers`, and builds nothing again. The archive goes
 to `out/kit/<version>/`. `--no-kit` leaves the lane out (a machine without the iOS cross toolchain, ldid and
-codesign_allocate); `--no-sapd` leaves it out too, since there is nothing to pack. `scripts/release/release.sh`'s
+codesign_allocate); `--no-sapd` leaves it out too, since there is nothing to pack. `oneios-tool release`'s
 kit lane is this command (`--out` its files folder, `--work` its kit folder) plus the upload: the kit release is
 published with the same linked changelog as the main release and a line saying the kit is host-tested only.
 
@@ -1201,6 +1215,10 @@ oneios-tool ioslog keyboard [SOURCE] [the same options as health]
 oneios-tool ioslog haptics [SOURCE] [the same options as health]
                                                       # the path of a haptic, step by step: feedbacks asked, the engine,
                                                       # the server, the Actuator's chain, level and device ("haptics" below)
+oneios-tool ioslog appleid [SOURCE...] [--json] [--detail] [-o FILE] [--boot last|all|UUID] [--stage DIR]
+                                                      # where an Apple ID sign-in or verification stopped: the steps in
+                                                      # order, every error's code chain and meaning, the kernel's
+                                                      # `ikernel: appleid:` lines; SOURCEs read together ("appleid" below)
 oneios-tool ioslog save SOURCE NAME.logarchive        # the copy the manual steps made, for other tools
 # every subcommand: [--volume N|NAME] [--block0 | --checkpoint XID] [--apfs own|fuse|auto] [-v]
 ```
@@ -1458,6 +1476,43 @@ synth and the device (the DSP chain).
 ```sh
 oneios-tool ioslog haptics data.img                        # the last boot of a copy of the Data store
 oneios-tool ioslog haptics ioslog.txt --detail -o h.txt    # a text file that `ioslog show -o` wrote; details in h.txt
+```
+
+`ioslog appleid` (2026-12-19, issue #373) says where an Apple ID sign-in or verification stopped
+(`crates/oneios-ioslog/src/appleid.rs`). It reads several logs together: iOS's own log (`phone pull-log`'s
+`ioslog.txt`, the live `session/ioslog.log`, a Data store image or a `.logarchive`) and the session's `xnuhost.log`,
+whose `ikernel: appleid:` lines (native iKernel, `runtime/ikernel/src/appleid.rs`) name what iOS does not log: an
+IOKit service an account daemon asked for and that the kernel does not have, and every exit of an account daemon.
+`phone pull-log` (and `--native`) writes it as `ioslog-appleid.txt` and `ioslog-appleid.json` and prints its
+`stopped at` line.
+
+| Step | Failed when | Whose |
+|---|---|---|
+| `adid` | akd's `com.apple.adid` lookups fail, ADI -45017 | ours: the launchd cache's adid job |
+| `containers` | `no system container path found for ID "com.apple.akd"` (or adid, the store daemons) | ours |
+| `fairplay` | `ikernel: appleid: adid[PID] IOKit lookup failed: no service: ...FairPlay...` | ours: native iKernel has no FairPlayIOKit |
+| `network` | `NSURLErrorDomain` in akd or the account daemons | not known |
+| `anisette-start` | Apple's provisioning start answers anything but 200 (503: a rate limit after a retry storm) | Apple's server |
+| `anisette-end` | `ADIProvisioningEnd failed` (-43004), `No Anisette for you today` | ours: the device side of ADI |
+| `keychain` | `ACMContextCreate failed`, `NSOSStatusErrorDomain` -26276 | ours: no Secure Enclave |
+| `sign-in` | `AKAuthenticationError` | read the chain under it |
+| `store-account` | `AMSErrorDomain` 7, "doesn't have a storefront" | not known |
+
+The first step that failed and never succeeded is the `stopped at` line, with what to check next. Under it, every
+error is one line per code chain, outermost first (`AKAuthenticationError -7018 < AKAnisetteError -8004 <
+AKUnderlyingADIErrors -43004`), with its count, first and last time, processes and the meaning of its cause
+(`--detail`: every code's meaning and one example line). adid's unsigned codes are shown as the OSStatus they are
+(`4294922244` is -45052). `--json` prints the same as one object, `"schema": "oneios-appleid/1"`: `stopped`,
+`steps[]` (`step`, `state`, `ok`, `failed`, `first_failed`, `last_failed`, `whose`, `example`), `errors[]` (`key`,
+`count`, `first`, `last`, `processes`, `chain[]` of `domain`, `code`, `meaning`, `whose`, and `example`) and
+`kernel[]`. Examples are one line cut to 400 bytes, with e-mail addresses, phone numbers and long tokens replaced
+(`<email>`, `<phone>`, `<token>`).
+
+```sh
+oneios-tool phone pull-log out/boot                                  # writes out/boot/ioslog-appleid.{txt,json}
+oneios-tool phone log --save out/boot/xnuhost.log                    # the session's log, for its `ikernel: appleid:` lines
+oneios-tool ioslog appleid out/boot/ioslog.txt out/boot/xnuhost.log  # iOS's log and the session's together
+oneios-tool ioslog appleid out/boot/ioslog.txt --json | jq .stopped  # for a script or the app
 ```
 
 
@@ -2875,6 +2930,7 @@ oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst --restore # re
 oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios --check # on device, identify the native build offline
 oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios # on device, fetch verified 24C69, migrate stopped 24B156 and select without booting
                                               # the original iKernel root and disks must be on the stage filesystem
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios [--remove] # on device, report or delete the 24B156 installation 24C69 replaced
 oneios-tool phone ikernel upgrade-v54 --firmware inputs/24C69 # stage an independent guest and disk
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 --check # verify leftover SystemOS transfer against the host copy
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 # reclaim that duplicate only, safe during a live session
@@ -5016,7 +5072,7 @@ instead of overwriting it. See [camera deployment](../../docs/building.md#updati
 ### Native iDroid and Metal source selection
 
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
-use [iDroid c554e1d0](https://github.com/tiann/iDroid/commit/c554e1d05e7e70794c91dd455c6fee82175e46c1).
+use [iDroid ab9709aa](https://github.com/tiann/iDroid/commit/ab9709aa20dbaf95ee869b212f636d0078855cc0).
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
 `metaltri`, `metalsurf`, `metalblur` and `metalfetch` with embedded MSL for runtime
 compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.

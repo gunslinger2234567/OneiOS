@@ -290,7 +290,9 @@ scripts/bg.sh kernel-hosted env HOSTED_OUT=me kernel/build-hosted.sh
 ```
 
 - **Linux** (x86_64 or arm64): stock clang plus xnu-linux-toolchain's ld64, mig and iig, set up by the script into
-  `out/toolchain` (no root; bubblewrap for the `/usr/bin` shims). Packages: [kernel/README.md](../kernel/README.md).
+  `out/toolchain` (no root; host shims on the local toolchain PATH). Packages: [kernel/README.md](../kernel/README.md).
+  For Linux iOS user-space builds, the default compiler is the first of `/usr/bin/clang` or `clang` on PATH
+  that accepts `-fno-objc-msgsend-selector-stubs` for arm64e iOS. Set `IOS_CLANG` to override it.
 - **macOS 27**: Xcode's clang and iphoneos SDK at `/Applications/Xcode.app` (`XCODE_APP=` for another place) and
   Homebrew's `cmake ninja unifdef llvm lld` (installed when missing). The pin is Xcode 27.2 (the Mac build host since 2026-11-12); `ALLOW_XCODE=1` builds
   with another. No container, no Linux toolchain.
@@ -439,7 +441,7 @@ oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-d
                                   #    --with-gunyah (or WITH_GUNYAH=1, optional GUNYAH_BIN=PATH) requires bin/oneios-gunyah
                                   #    and lib/gunyah's crosvm, firmware and host modules (oneios-tool build gunyah host),
                                   #    and emits "gunyah_runner": "bin/oneios-gunyah" in runtime.json (omitted when absent);
-                                  #    CI and scripts/release/release.sh package with --with-gunyah by default;
+                                  #    CI and oneios-tool release package with --with-gunyah by default;
                                   #    OUT_DIR=DIR KERNEL_DIR=DIR for another output and kernel (relative: from the current folder)
                                   #    METAL_DIR=DIR (userland/metal/build.sh's output) CAMERA_DIR=DIR (userland/camera/build.sh's):
                                   #    the iOS plug-ins as lib/guest/, which the phone's Make iOS image seeds (releases.md)
@@ -596,7 +598,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`c554e1d05e7e70794c91dd455c6fee82175e46c1` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`ab9709aa20dbaf95ee869b212f636d0078855cc0` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
@@ -638,7 +640,7 @@ in addition to the stable targets. On Linux run
 pkg-config, Bison, Flex, glslangValidator >= 12.2, Meson >= 1.7, and Mesa's Mako, PyYAML and packaging
 dependencies. Then run `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel VERSION`.
 [Release CI](releases.md#ci-and-releases) verifies the guest checksums across that transfer. A local
-`scripts/release/release.sh VERSION --skip-tests --build-only` also needs the native GPU prerequisites
+`oneios-tool release VERSION --skip-tests --build-only` also needs the native GPU prerequisites
 unless given a complete `IKERNEL_DIR`. The hosted plug-ins have their own prerequisites in section 9.
 
 For a **standalone, headless** run beside One UI, use `phone ikernel stage` and `prepare-root`.
@@ -1146,6 +1148,19 @@ iOS page. The hosted image still reports 24B156. If iOS asks to finish setup,
 follow the prompts without erasing the phone. Check your photos, documents,
 app data and preferences, then launch OneiOS. The two copies have independent
 data after the switch. **Remove the iOS files** deletes both installations.
+
+**Delete the old copy.** When iOS 27.3 works, OneOS's iOS page shows **Delete the old iOS 27.2.1 copy** with the
+space it uses. It deletes the old system, its disk and its copy of the iOS data; there is no way back to 27.2.1
+afterwards without a new download. The same from a root shell on the phone:
+
+```sh
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios            # reports "old iOS 24B156 BYTES"
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios --remove   # deletes it
+```
+
+It refuses while iOS runs, when the selected system is not a whole 24C69, and after an interrupted exchange
+(host-tested only).
+
 For phone validation, look
 for `iKernel: installed 24C69`, a successful switch and `BootedOSVersion = 24C69`
 in the iOS log, then check the migrated data and return to One UI.
@@ -2283,21 +2298,52 @@ plug-ins occupy `kernel/` and `lib/guest/`; 24A446 occupies their `24A446/` subd
 not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
 [the SAPD build notes](sapd.md) for which files are checked.
 
-`scripts/release/release.sh VERSION --skip-tests [--build-only]` (run under `scripts/bg.sh`) builds the same files on
-the build machine and runs package and signing checks before publishing. The APK starts while the host
-`oneios-tool` is prepared once for the runtime and SAPD kit lanes. The runtime carries the Metal plug-in and the
+`oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
+package and signing checks. The APK, runtime preparation, SAPD kit, and Gunyah build lanes run concurrently
+and reuse the host CLI. Packaging waits for Gunyah where required and does not run if its build fails.
+Release defaults to the available CPU count; use `--jobs N` to limit build workers. Concurrent lanes split
+the budget, and newly-started commands reuse the capacity of finished lanes. A running command keeps the
+budget it started with. Gunyah's crosvm, EDK2, and host modules build in separate work directories.
+A foreground terminal shows a live summary and one row per lane. The rows shorten to the terminal width, so a
+portrait SSH session can show the current stage, known percent, elapsed time, and failures without wrapping.
+Failures show a short reason and block release finalization; independent lanes can finish.
+Full compiler output stays in `out/release-local/VERSION/logs/`; use `--progress text` to stream it instead.
+For a background job, use `scripts/bg.sh` and plain-text logs. Use `--build-only` to generate the assets and
+linked release notes without uploading them. The runtime
+carries the Metal plug-in and the
 capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them
 out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-dir DIR`, `--no-metal-amd`: releases.md); CI's runtime has neither, so a phone-made image with a CI runtime composites on the CPU. It signs the APK with the debug key CI uses, `secrets/oneios-debug.keystore`, which is git-ignored (releases.md,
 "Releasing from a build machine" and "The debug key").
-The release runtime supplies the Gunyah host files. Use the [Gunyah build and staging instructions](gunyah.md#the-build-in-order)
-to put its guest images and boot disk on the phone before switching to Gunyah.
+For a local Gunyah host build, install the pinned Rust toolchain and targets before the first release:
+
+```sh
+rustup toolchain install 1.85.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none-softfloat
+```
+
+Release preflight checks these targets before starting any build lanes. It does not install them automatically.
+An APK-only release, an explicit prebuilt Gunyah host, or a release without Gunyah does not require this preflight.
+
+On Arch Linux and derivatives such as CachyOS, the CLI checks the selected Gunyah build tools before starting.
+For a local firmware, host-module, or guest-kit build it lists the missing packages and asks before running
+`sudo pacman -S --needed`. CI and non-interactive shells get the manual command instead; the CLI never installs
+packages without confirmation. A cached or prebuilt Gunyah host skips the host dependencies, but not checks for
+explicitly requested EFI loaders or a native kernel seed. A custom `CLANG_BIN` must already contain the full
+CLANGPDB toolchain. When building host modules, Docker must also be running and accessible to the current user.
+The CLI checks this but does not start the service or grant Docker permissions.
+
+The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
+logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
+
+The release runtime supplies the Gunyah host files. `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`
+also builds the native template and EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
+Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#the-build-in-order).
 
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).
 The first release is [`v0.1.0`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.0) (2026-11-10).
 
-**The SAPD kit lane.** `scripts/release/release.sh VERSION` also builds and publishes the SAPD kit the phone fetches
+**The SAPD kit lane.** `oneios-tool release VERSION` also builds and publishes the SAPD kit the phone fetches
 without a PC, as a lane of its own with its log in `out/release-local/VERSION/logs/kit.log`. The lane calls
 `oneios-tool build kit VERSION --out out/release-local/VERSION/files --work out/release-local/VERSION/kit`, which
 runs the existing builders (`build guest sapd --component ios,inject` for the phone signer and the inject and
@@ -2809,6 +2855,9 @@ oneios-tool ioslog keyboard data.img [--detail] [-o FILE]           # the keyboa
 oneios-tool ioslog haptics data.img [--detail] [-o FILE]            # the path of a haptic, step by step (feedbacks asked, the engine,
                                                                     #   the server, the Actuator's chain, level and device): the first
                                                                     #   step with a 0 is where it stops (README.md "haptics")
+oneios-tool ioslog appleid ioslog.txt xnuhost.log [--json] [--detail]  # where an Apple ID sign-in stopped: the steps in order,
+                                                                    #   every error's code chain and meaning, the kernel's
+                                                                    #   `ikernel: appleid:` lines (README.md "appleid")
 oneios-tool ioslog save data.img out/session.logarchive             # the .logarchive the manual steps made
 oneios-tool image apfs-checkpoints data.img                         # the store's checkpoints: which pass the checks, and why the others do not
 oneios-tool image apfs-check out/image/20F66/os.img [PATH] [-v]       # every compressed file as iOS reads it: exit 1 names the ones it cannot

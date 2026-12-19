@@ -4,6 +4,49 @@ Work that is known and wanted but not on the critical path to a first phone boot
 blockers live in the board, [agents.md](agents.md), and the status in [../README.md](../README.md). Keep this list
 short: an item here has a one-line what and why, and points at the file or doc that describes it.
 
+## After 0.1.99: open work (2026-12-19)
+
+Nothing new in 0.1.99 was booted on a phone. Release notes: [releases.md](releases.md).
+
+### Galaxy S23 stuck on the Apple logo with iKernel ([#414](https://github.com/akshaynexus/OneiOS/issues/414))
+
+Known: the same S23 (5.15 kernel) booted iKernel on 0.1.93, 0.1.94 and 0.1.96, and failed on both 0.1.97 switches. The
+S24 Ultra (6.1 kernel) boots 0.1.97. backboardd starts, then opens no HID service and no display. The cause is not
+proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKernel host and the guest parts found none.
+`3a580453` adds one restart with a stack dump and keeps the stack limit finite
+([native-runtime.md](native-runtime.md), "BackBoard that never opens its input devices").
+
+- [ ] Get an S23 log from 0.1.99. Look for `panel link on` (good), or `backboardd pid N hangs before it opened the HID
+  services` and the stacks after it. Fix what the stacks show.
+- [ ] With no such log, compare iKernel binaries built between the two tags on an S23. Start with `5c44959a` (#394),
+  the iDroid update.
+
+### Galaxy S23 heat limits from PR [#402](https://github.com/akshaynexus/OneiOS/pull/402)
+
+- [ ] Boot the new limits on an S23 before the next release and compare the `thermal:` and `frame:` lines with 448 /
+  120000. The `galaxy-s23` row now has `thermal-cap-uclamp-max=640` and `thermal-cap-dwell-ms=30000`, the S24 Ultra's
+  values (2026-12-19, host-tested only). The 55 C battery return and its 60% cap are unchanged. Hosted XNU only.
+
+### Galaxy S24 Ultra ([#415](https://github.com/akshaynexus/OneiOS/issues/415))
+
+- [ ] AirDrop receives nothing: the Wonder radio hears almost no frames ([airdrop.md](airdrop.md)).
+- [ ] The share sheet hangs and iOS's watchdog ends Photos. The report has no iOS log: take one with
+  `oneios-tool phone pull-log` during the hang.
+- [ ] Boot the microphone fix (`2bcd9dc1`): Voice Memos, dictation and Siri. Proof lines: `ikernel: mic: audiomxd: pcm
+  opened` and `DigitalMic: published`.
+
+### OneOS app ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
+
+- [ ] Run its new host tests. They compile with the app but were not run before 0.1.99:
+  `./gradlew :core:root:testDebugUnitTest :core:model:test` in `app/app-android`.
+- [ ] On a phone: a new install that picks iOS 27.3, and **Delete the old iOS 27.2.1 copy** after an update. The 72 GiB
+  of free room the first one asks for is an estimate.
+
+### Gunyah
+
+- [ ] Its guest is iOS 27.0.1 (24A446) only, because the native XNU seed is prelinked with that build's kexts. 27.2.1
+  (24B156) needs a new seed and a phone boot. 27.3 (24C69) has no pairing files yet ([gunyah.md](gunyah.md)).
+
 ## Camera
 
 **Working on the Galaxy S24 Ultra** for still photos on all four rear cameras and the front camera.

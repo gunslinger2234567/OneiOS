@@ -62,6 +62,7 @@ fn host_device() {
                 key,
                 "gpu"
                     | "panel-fallback"
+                    | "panel-rotate"
                     | "corner-radius"
                     | "artwork-subtype"
                     | "boot-args-add"
@@ -97,6 +98,7 @@ fn host_device() {
                     | "clocks-top"
                     | "task-trim-idle"
                     | "cpu-pin"
+                    | "cpu-pin-core-ctl"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
                     | "ipsw-profile"

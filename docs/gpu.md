@@ -906,6 +906,15 @@ At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO
 [0x77a500000, +1024 KiB)`. What reads these addresses (and what then uses the zeros) is still not known.
 Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_fault_gets_a_guard_in_a_window_free_of_bos`.
 
+**Reused GPU addresses on KGSL SVM (S23, `0x43050a00`).**
+- The guest can give the address of a BO it has not released yet to a new BO. KGSL still held the range, so the
+  new BO could be left without GPU memory and the context's submits refused. The renderer now flushes the context,
+  writes the old BO back and unmaps it: `gpu: kgsl-svm: va-reuse N: context C: res R unmapped, ...`.
+- Lasting diagnostics: `va-diag` names the holders of an address a BO could not get (first 100 failures);
+  `sync-diag` (10 s) gives the sync pool's lock waits, busy time and CPU time.
+- Tested: host tests. On an S23 `SM-S911U1`, iOS `24B156`, `va-reuse` fired twice in a session of about 380 s with
+  no `has no GPU memory` line and no backboardd exit. Sessions of 15 minutes or more are not tested.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
@@ -1607,7 +1616,7 @@ leaves the seed's Metal plug-in in place; `oneios-camera-addon: boot addon: N fi
 **An image made on the phone gets the Metal plug-in from the runtime (2026-11-24).** Before this, the phone's Make
 iOS image (`serve make-image`) placed no plug-in (the app gives none, the runtime carried none), and iOS composited
 on the CPU unless a developer staged the boot add-on from the Mac. Now a release's runtime carries the bundle and
-the capture plug-in in `lib/guest/` (`scripts/release/release.sh` builds them from HEAD; `runtime/package.sh`
+the capture plug-in in `lib/guest/` (`oneios-tool release` builds them from HEAD; `runtime/package.sh`
 `METAL_DIR`, `CAMERA_DIR`; [releases.md](releases.md)), and `make-image` seeds the staged runtime's into the image
 when the bundle's `oneios-target` is the image's, with their CDHashes in `owner-trust.json`
 ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). The same log lines as
@@ -1621,7 +1630,7 @@ metal2vulkan-rt plug-in refused the blur over `BGR10_XR`, issue #81) and booted 
 fix) still ran v0.1.36's plug-in (`oneios-gpu-addon: boot addon: -1 files (-1 none)`: nothing replaced the seed's;
 the same seed and a Data store carried on from the #81 boots), and backboardd aborted three times with `Metal failed
 to build render pipeline`. xnuhost had a fallback to the runtime's `kernel/gpuaddon` (v0.1.39), but no release
-carried one. Now `scripts/release/release.sh` packs each plug-in it builds also as the runtime's boot addon
+carried one. Now `oneios-tool release` packs each plug-in it builds also as the runtime's boot addon
 (`runtime/package.sh` `METAL_BOOT_ADDON=1`: the default build's `NativeAdrenoMetal.gpuaddon` as `kernel/gpuaddon`,
 24A446's as `kernel/24A446/gpuaddon`, each with its `.cdhashes`; about 9.5 MB each), and xnuhost, when the image set
 has no `kernel.kc.gpuaddon`, takes `kernel/<the set's build>/gpuaddon`, else `kernel/gpuaddon`, only when every
@@ -3437,3 +3446,27 @@ The owner preferred this build in use. The measurements do not establish
 a consistent gain over pacing alone, sustained 120 FPS or blur correctness.
 One UI and the original files were restored. All 40 runtime hashes matched
 on rebuild and 41 Reims presentation tests passed serially.
+
+### Upright display on a sideways panel (Galaxy Z Fold5 inner screen, issue 396)
+
+The Fold5's inner panel scans 2176x1812 while the phone is upright at 1812x2176,
+so an unturned iKernel picture is rotated 90 degrees against the touchscreen.
+`panel-rotate=auto|0|90|270` (xnuhost.conf / `--set`, see [booter](booter.md))
+names the clockwise turn of iOS's picture on a panel whose KMS mode is wider than
+tall; a portrait mode is never turned. `auto` leaves a phone's own value, and the
+`galaxy-fold5` row sets `panel-rotate=270` (90 degrees counter-clockwise; the
+cover screen stays unturned).
+
+xnuhost gives iOS the upright panel size (the scanout link still carries the
+panel's own KMS mode) and starts `ikernel-gpuhost` with `--scanout-turn 270`.
+`ikernel-gpuhost` passes the turn to Reims overlay
+[0025](../runtime/ikernel-gpuhost/patches/reims-vgpu/0025-android-turn-the-direct-window.patch)
+through `rvg_android_set_panel_turn` before it creates the graphics device. The
+present pass then uses turned texture coordinates in the one full-viewport draw,
+so there is no extra pass, copy or CPU work; the window layout and the mode
+offered the guest exchange their sides. Without a turn every path is unchanged.
+
+Host-tested only (unit tests for the size, command line and corner coordinates
+pass; the runtime and the Reims patch are built by the release): not yet
+phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
+`frame:`, touch and `thermal:` lines.

@@ -66,9 +66,9 @@ const APPLE_NAMES: [&str; 19] = [
 ];
 /// Optional opt-in Gunyah/crosvm runner binary (emitted as "gunyah_runner" in runtime.json only when staged).
 pub const GUNYAH_RUNNER: &str = "bin/oneios-gunyah";
-/// The guest kit's native kernel template (`build gunyah kernel-seed`), beside the session kernels.
-const GUNYAH_SEED: &str = "lib/gunyah/kernel-seed/xnu.macho";
-const GUNYAH_SEED_PROFILE: &str = "ios-27.0.1-24A446";
+/// The guest kit's native kernel templates (`build gunyah kernel-seed`), one folder per iOS build, beside the session
+/// kernels.
+const GUNYAH_SEEDS: &str = "lib/gunyah/kernel-seed/";
 /// Thin (both widths, both byte orders) and fat (both widths, both byte orders).
 const MACHO_MAGICS: [[u8; 4]; 8] = [
     [0xcf, 0xfa, 0xed, 0xfe],
@@ -265,6 +265,8 @@ const MH_BUNDLE: u32 = 8;
 pub const IKERNEL_GUEST: &str = "lib/guest/ikernel/24B156";
 /// New native builds include the Ultra layout helper. Earlier kits can omit it.
 pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
+/// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
+pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
 /// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
 /// change between the installed bundle and the transport paths below.
 pub const IKERNEL_APP: &str = "Applications/OneiOS.app";
@@ -300,6 +302,7 @@ pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str,
     let present = |name| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     ikernel_guest_files()
         .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
+        .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
         .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
 }
 
@@ -322,6 +325,8 @@ fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Res
         }
         if relative == IKERNEL_ISLAND {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
+        } else if relative == IKERNEL_CAMERA_ZOOM {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.CameraZoom")))?;
         } else if relative == APP_CODE {
             for parent in ["Applications", IKERNEL_APP] {
                 if !dir.join(parent).symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -777,15 +782,19 @@ fn kb_entries(stage: &Path) -> Result<Value> {
     Ok(out)
 }
 
-/// The Gunyah guest kit's native kernel template. The phone prelinks it into its own guest, and no session boots it
+/// A native kernel template of the Gunyah guest kit, in the folder of its iOS build. The phone prelinks it into its own guest, and no session boots it
 /// from the package, so it is never runtime.json's "kernel". `own_kernel` has already checked its provenance.
-fn gunyah_seed(record: &Value) -> Result<()> {
-    if record.get("profile").and_then(Value::as_str) != Some(GUNYAH_SEED_PROFILE) {
-        return refused(format!("{GUNYAH_SEED}: the Gunyah seed must be a {GUNYAH_SEED_PROFILE} kernel"));
+fn gunyah_seed(relative: &str, build: &str, record: &Value) -> Result<()> {
+    let profile = record.get("profile").and_then(Value::as_str).unwrap_or_default();
+    if profile.rsplit('-').next() != Some(build) {
+        return refused(format!(
+            "{relative}: its record's profile is {}, its folder names build {build}",
+            repr_str(profile)
+        ));
     }
     match record.get("config") {
         Some(config @ Value::Dict(_)) if config.get("XNU_HOSTED").and_then(Value::as_str) != Some("y") => Ok(()),
-        _ => refused(format!("{GUNYAH_SEED}: the Gunyah seed must be a native kernel, not a hosted one")),
+        _ => refused(format!("{relative}: the Gunyah seed must be a native kernel, not a hosted one")),
     }
 }
 
@@ -831,8 +840,12 @@ fn checked(stage: &Path) -> Result<Checked> {
             Some("Mach-O") => {
                 let mut record = own_kernel(&path, &relative)?;
                 record.set("path", relative.as_str());
-                if relative == GUNYAH_SEED {
-                    gunyah_seed(&record)?;
+                if let Some(build) = relative
+                    .strip_prefix(GUNYAH_SEEDS)
+                    .and_then(|r| r.strip_suffix("/xnu.macho"))
+                    .filter(|b| !b.contains('/'))
+                {
+                    gunyah_seed(&relative, build, &record)?;
                     continue;
                 }
                 // kernel/<build>/xnu.macho: another iOS build's kernel, the build its record's profile names

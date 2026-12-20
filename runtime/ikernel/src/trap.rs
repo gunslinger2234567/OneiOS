@@ -15,7 +15,7 @@
 use core::ffi::{c_int, CStr};
 
 use crate::log::{log_on, Log};
-use crate::signals::{current_thread, guest_sigreturn, probe_tick};
+use crate::signals::{guest_sigreturn, probe_tick};
 use crate::{commpage, darwin, gen, proc, vm};
 
 use crate::signals::ThreadHost;
@@ -125,17 +125,17 @@ pub fn mach_name(n: c_int) -> &'static CStr {
     c"?"
 }
 
-pub fn dispatch(uc: *mut ucontext_t) {
+pub fn dispatch(th: *mut ThreadHost, uc: *mut ucontext_t) {
     proc::stay_if_ending();
     commpage::quiescent_tick();
-    dispatch_call(uc);
+    dispatch_call(th, uc);
     proc::stay_if_ending();
 }
 
-fn dispatch_call(uc: *mut ucontext_t) {
+fn dispatch_call(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // Probes go in once the program is past its start (dyld maps over the cache's pages).
     probe_tick();
-    let mut c = Ctx { uc, th: current_thread() };
+    let mut c = Ctx { uc, th };
     let x = c.x();
     // SAFETY: x points at the live frame's 31 registers; th is null or this thread's block.
     unsafe {
@@ -270,6 +270,8 @@ fn dispatch_call(uc: *mut ucontext_t) {
                     | gen::B_writev_nocancel
                     | gen::B_wait4
                     | gen::B_wait4_nocancel
+                    | gen::B_waitid
+                    | gen::B_waitid_nocancel
                     | gen::B_accept
                     | gen::B_accept_nocancel
                     | gen::B_recvfrom

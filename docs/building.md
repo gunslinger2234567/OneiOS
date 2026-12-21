@@ -25,13 +25,15 @@ $T build all --profile 24B156
 
 `build all` fetches once, runs the kernel, guest, and core-helper lanes concurrently with the full available CPU
 allowance, packages the Android runtime once, then builds and packs the image. It reuses verified artifacts and
-existing build caches. Camera, sapd, FairPlay, helpers, and Metal RT are on by default; test suites stay skipped.
+existing build caches. Camera, sapd, FairPlay, helpers, and `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) are on by
+default; test suites stay skipped.
 The package version defaults to the local-only `0.0.0-dev`. Useful standalone stages and opt-outs:
 
 ```sh
 $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
+$T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build ikernel                                   # native runtime binaries (rust + gpuhost)
@@ -41,7 +43,8 @@ $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
 $T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
-$T build guest metal --no-metal-rt                   # legacy bridge (missing some current frontend ABI exports)
+$T build guest metal --metal-rt                      # fallback: metal2vulkan-rt + Turnip
+$T build guest metal --no-metal-rt                   # legacy 624bab3 bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
@@ -1422,6 +1425,13 @@ to replace only the V54 profile and ISP. This leaves preferences, registry, iden
 launch jobs alone. Take a `phone ikernel backup --out DIR` before staging. A first-time
 installation needs the full sync below.
 
+Full sync and camera-only sync rebuild the profile from the saved original.
+A runtime guest update also regenerates it during `phone ikernel prepare-v54`.
+If the HAL is busy, preparation keeps the previous camera profile. Retry the
+camera-only command when the HAL is available. Both sync paths preserve the
+firmware Microphone entry when the driver includes the microphone FIFO.
+Set `ONEIOS_IKERNEL_MIC=0` in the preparation or sync environment to omit it.
+
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
 select `--guest-parts camera` and use just `--camera-provider` in the sync above. This stages
 the signed ISP.mediacapture with the V54 profile, including the rear secondary stream configuration.
@@ -2695,6 +2705,9 @@ The GPU builder tests also check the Mesa patch list. Rebuild both native parts 
 [Turnip compiler](port-handoff/turnip-loop-expansion.md) and
 [Reims pressure checks](port-handoff/s26-compile.md). A prebuilt `TURNIP`
 override skips compiling the patched driver.
+
+The offline command `out/ikernel/host/fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]`
+uses the saved firmware profile. Include `-microphone` only with a microphone-capable guest audio driver.
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds host and Android tools
 with the v27 launchd policy. For an offline copy of a v14 through v26 iPhone root,

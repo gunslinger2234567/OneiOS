@@ -6,7 +6,9 @@ use super::super::{
     airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
     ONEIOS_APP_BUNDLE_ID,
 };
-use super::{check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_SHA};
+use super::{
+    check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA,
+};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
@@ -40,6 +42,12 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
     }
     let hash = oneios_common::sha256_file(&dt)?.1;
     if size == 68_474 && hash == TREE_SHA && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24B156") {
+        return Ok(true);
+    }
+    if size == TREE_24C69_SIZE
+        && hash == TREE_24C69_SHA
+        && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24C69")
+    {
         return Ok(true);
     }
     upgrade::matches_tree(stage, root, size, &hash)
@@ -90,6 +98,7 @@ impl Payload {
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
         let mut stamp = oneios_common::sha256_file(sums)?.1;
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam2-muted" } else { ":cam2" });
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -430,7 +439,11 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
-    let patched = camera::configure_camera_profile(&original, &lenses, model).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
+    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
+        && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
+    let patched = camera::configure_camera_profile_with_input(&original, &lenses, model, microphone)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
         fs::write(tmp.join(CAM_ORIG), original)?;
@@ -615,6 +628,7 @@ mod tests {
         assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
         let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
         assert!(!newer_build.camera_zoom);
+        assert!(newer_build.stamp.contains(":cam2"));
         assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let root = stage.join("root");

@@ -53,7 +53,15 @@ fn host_device() {
     let t = host_table();
     assert_eq!(t.first().map(|e| e.name), Some("galaxy-s24-ultra"));
     for (i, e) in t.iter().enumerate() {
-        assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
+        assert!(
+            !e.name.is_empty()
+                && !e.label.is_empty()
+                && !e.models.is_empty()
+                && !e.socs.is_empty()
+                && !e.platforms.is_empty(),
+            "{}: missing name/label/models/socs/platforms",
+            e.name
+        );
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
         assert!(t[..i].iter().all(|o| !o.name.eq_ignore_ascii_case(e.name)));
         for c in e.config {
@@ -178,19 +186,26 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
         ("SM-S918B", "dm3q", "SM8550", "galaxy-s23-ultra"),
         ("SM-F731B", "b5q", "SM8550", "galaxy-flip5"),
         ("SM-F766B", "b7r", "SM8750", "galaxy-flip7"),
+        ("SM-F766B", "b7s", "s5e9955", "galaxy-flip7"),
         ("SM-F946B", "q5q", "SM8550", "galaxy-fold5"),
+        ("SM-F946B", "", "SM8550", "galaxy-fold5"),
         ("SM-F956B", "q6q", "SM8650", "galaxy-fold6"),
         ("SM-F966B", "q7q", "SM8750", "galaxy-fold7"),
     ] {
-        let p = phone(&tmp, want, model, dev, "", soc, "QTI");
+        let p = phone(&tmp, &format!("{want}-{model}-{dev}-{soc}"), model, dev, "", soc, "QTI");
         assert_eq!(detect(&p, &empty), (want, format!("matched by ro.product.model={model}")));
+    }
+    // Generic SoC fallback precedence stays on the flagship entries.
+    for (soc, want) in [("SM8550", "galaxy-s23"), ("SM8650", "galaxy-s24-ultra"), ("SM8750", "galaxy-s25-ultra")] {
+        let p = phone(&tmp, &format!("soc-only-{soc}"), "", "", "", soc, "QTI");
+        assert_eq!(detect(&p, &empty), (want, format!("matched by ro.soc.model={soc} (the SoC's entry)")));
     }
 
     // Each known phone by its model (the phone gates' properties).

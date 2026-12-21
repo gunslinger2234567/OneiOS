@@ -3295,8 +3295,15 @@ samples. Backoff covered 2,134 background threads at that point and 2,442 at
 105.4 °C five seconds later. The SoC then fell to 89.2 °C. A separate rise to
 104.6 °C preceded the GPU host's out-of-memory errors and abort.
 
-The background ceiling now reaches 192 at SoC heavy pressure and refreshes
-while hot. On all native profiles, cooldown or a foreground promotion
+The background ceiling reaches 192 at SoC heavy pressure and refreshes while
+hot, with a 1 s sustained heavy dwell before clamping and a 5 s cooldown
+before releasing so brief video/UI spikes do not oscillate `/proc` scans;
+trapping pressure remains immediate and descendant scans run on a dedicated
+worker thread off the thermal loop. Foreground media, Now Playing, Live
+Activity/widget, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
+`WidgetRenderer_`, `chronod`, `MobileSafari`, `com.apple.WebKi`,
+`cameracaptured`, `Camera`, `coreaudiod`, `avconferenced`) stay excluded from
+background clamps. On all native profiles, cooldown or a foreground promotion
 restores each thread's prior ceiling. If another scheduler changed the
 ceiling during backoff, its value becomes the new baseline. Host tests cover
 these changes, the reported temperature sequence, new thread coverage and GPU
@@ -3330,12 +3337,13 @@ when the environment has no override and `ikernel-scanout-ubwc` is on.
 Setting `ikernel-scanout-ubwc=0` forces linear allocation. Other models
 retain their allocator policy. See [GPU notes](gpu.md) for validation.
 
-On the same S24 Ultra GPU path, `ikernel-swap-pacing=1` (default) lets
+On every phone with a staged GPU driver, `ikernel-swap-pacing=1` (default) lets
 BackBoard wait at SwapBegin for the display worker to take a pending
-unfenced frame. Set `ikernel-swap-pacing=0` to restore unrestricted
-submission. An explicit setting takes precedence over the inherited
-`IKERNEL_SWAP_PACING` value. The [native runtime](native-runtime.md)
-describes the timeout and counters.
+unfenced frame (previously gated to S24 Ultra only; S24 Ultra behavior is
+unchanged; issue #444, host-tested, not phone-booted on Fold5). Set
+`ikernel-swap-pacing=0` to restore unrestricted submission. An explicit setting
+takes precedence over the inherited `IKERNEL_SWAP_PACING` value. The
+[native runtime](native-runtime.md) describes the timeout and counters.
 
 On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
 unless inherited, so the window's copy is queued behind the frame's
@@ -3392,3 +3400,8 @@ expects EGL to supply a cache. Explicit environment settings win, including
 the older `MESA_GLSL_CACHE_DIR`. Set `MESA_SHADER_CACHE_DISABLE=true` in
 the supervisor environment to opt out. The guest and other children keep
 their original environments.
+
+For SM-S948 iKernel capture, xnuhost preserves a fixed-rate wide camera
+request for 1920x1080 during start, restart and lens switch. Telephoto
+and variable-rate preview keep the 4:3 HAL workaround. The capture
+wire protocol is unchanged. See [rear video](hardware.md#ikernel-rear-video-and-43-capture).

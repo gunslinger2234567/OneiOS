@@ -13,6 +13,7 @@ use crate::signals::ThreadHost;
 use crate::sys::{errno, mcontext_t, ucontext_t};
 use crate::{darwin, gpu, identity, macho, pacga, path, trap, vm};
 
+pub(crate) mod airplay;
 pub(crate) mod preflight;
 pub(crate) mod radio;
 pub(crate) mod tsd;
@@ -63,13 +64,15 @@ pub struct Image {
     pub entry: u64, // LC_UNIXTHREAD pc (dyld), slid
     pub dev: u64,
     pub ino: u64,
-    pub platform: u32,  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
-    pub uuid: [u8; 16], // LC_UUID of the selected Mach-O slice, zero if absent
+    pub platform: u32,    // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub uuid: [u8; 16],   // LC_UUID of the selected Mach-O slice, zero if absent
+    pub cdhash: [u8; 20], // LC_CODE_SIGNATURE SHA-256 cdhash (first 20 bytes)
+    pub has_cdhash: bool,
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16] }
+        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16], cdhash: [0; 20], has_cdhash: false }
     }
 }
 
@@ -1275,28 +1278,106 @@ pub fn reset_and_map_shared_cache(guest_dir: &CStr) {
 
 // ---- instruction rewriting & Mach-O loading ------------------------------------------------------------------------
 
+fn thread_read(insn: u32) -> Option<u32> {
+    // The guest thread pointer lives in x18. Keep ThreadHost * out of
+    // the guest by returning zero for its TPIDR_EL0 read.
+    match insn & kMrsTpidrMask {
+        0xD53BD060 => Some(0xAA1203E0 | (insn & 31)),
+        kMrsTpidrEl0 => Some(kMovFromXzr | (insn & 31)),
+        _ => None,
+    }
+}
+
+// A child inherits only offsets in the immutable linker, never an address
+// or instruction derived from a particular exec's slide.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LinkerSegment {
+    dev: u64,
+    ino: u64,
+    size: i64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    offset: u64,
+    len: u64,
+}
+
+impl LinkerSegment {
+    fn new(st: &libc::stat, offset: u64, len: u64) -> Self {
+        Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            size: st.st_size,
+            mtime: (st.st_mtime, st.st_mtime_nsec),
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+            offset,
+            len,
+        }
+    }
+}
+
+struct LinkerIndex {
+    key: LinkerSegment,
+    words: Vec<u32>,
+}
+
+impl LinkerIndex {
+    fn candidates<'a>(cache: &'a std::sync::OnceLock<Self>, key: LinkerSegment, text: &[u32]) -> Option<&'a [u32]> {
+        const LIMIT: usize = 16384;
+        if key.len > u32::MAX as u64 || key.len / 4 != text.len() as u64 {
+            return None;
+        }
+        let index = cache.get_or_init(|| Self {
+            key,
+            words: text
+                .iter()
+                .enumerate()
+                .filter(|&(_, &op)| op == kSvcInsn || thread_read(op).is_some())
+                .take(LIMIT + 1)
+                .map(|(i, _)| i as u32)
+                .collect(),
+        });
+        // A changed file, another segment, or an unexpectedly dense input
+        // takes the ordinary full scan. Never skip sites beyond the bound.
+        (index.key == key && index.words.len() <= LIMIT).then_some(&index.words)
+    }
+}
+
+fn rewrite_indexed(text: &mut [u32], indices: &[u32], collect_svc: bool) -> Vec<u64> {
+    let base = text.as_ptr() as u64;
+    let mut sites = Vec::new();
+    for &idx in indices {
+        let i = idx as usize;
+        let addr = base + u64::from(idx) * 4;
+        if let Some(word) = thread_read(text[i]) {
+            text[i] = word;
+            clear_cache(addr, addr + 4);
+        } else if collect_svc && text[i] == kSvcInsn && text.get(i + 1).is_some_and(|&next| is_safe_svc_next(next)) {
+            sites.push(addr);
+        }
+    }
+    sites
+}
+
 /// Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 pub fn rewrite_tpidrro(addr: u64, len: u64) {
-    // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
-    // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
-    let w = addr as *mut u32;
-    let n = (len / 4) as usize;
-    let mut hits = 0u64;
+    if len < 4 {
+        return;
+    }
     // SAFETY: caller supplies a writable code range [addr, addr + len) aligned for 32-bit ARM64 instructions.
-    unsafe {
-        for i in 0..n {
-            let insn = *w.add(i);
-            if (insn & 0xFFFFFFE0) == 0xD53BD060 {
-                *w.add(i) = 0xAA1203E0 | (insn & 31);
-                hits += 1;
-            } else if (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
-                *w.add(i) = kMovFromXzr | (insn & 31);
-                hits += 1;
-            }
+    rewrite_reads(unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, (len / 4) as usize) });
+}
+
+fn rewrite_reads(text: &mut [u32]) {
+    let mut hits = 0u64;
+    for op in text.iter_mut() {
+        if let Some(word) = thread_read(*op) {
+            *op = word;
+            hits += 1;
         }
     }
     if hits != 0 {
-        clear_cache(addr, addr + len);
+        let addr = text.as_ptr() as u64;
+        clear_cache(addr, addr + core::mem::size_of_val(text) as u64);
         ilog!(kLoad, "rewrote %llu tpidr reads at %#llx", hits as c_ulonglong, addr as c_ulonglong);
     }
 }
@@ -1367,7 +1448,8 @@ fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> 
 
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
-    let e = path::resolve(guest_path, true, &mut host, None, None);
+    let mut canonical = [0u8; path::kMax];
+    let e = path::resolve(guest_path, true, &mut host, Some(&mut canonical), None);
     if e != 0 {
         return e;
     }
@@ -1379,7 +1461,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     // SAFETY: plain fstat on open fd.
     let st = unsafe {
         let mut st: libc::stat = core::mem::zeroed();
-        libc::fstat(fd, &mut st);
+        if libc::fstat(fd, &mut st) != 0 {
+            let err = darwin::err(errno());
+            libc::close(fd);
+            return err;
+        }
         st
     };
     let Some((base, limit, header)) = macho_header(fd, guest_path, filetype, st.st_size.max(0) as u64) else {
@@ -1455,6 +1541,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         }
         let c = &cmds[off as usize..(off + size) as usize];
         image.read_metadata(cmd, c);
+        if filetype == 2 && cmd == 0x1d && size >= 16 {
+            // LC_CODE_SIGNATURE: populate executable_cdhash for KernelArgs apple[].
+            let dataoff = u64::from(rd_u32(&c[8..]));
+            let datasize = rd_u32(&c[12..]);
+            if datasize >= 12 && (limit == 0 || (dataoff <= limit && u64::from(datasize) <= limit - dataoff)) {
+                if let Some(cdhash) = crate::codesign::parse_cdhash_at(fd, base + dataoff, datasize) {
+                    image.cdhash = cdhash;
+                    image.has_cdhash = true;
+                }
+            }
+        }
         if cmd == 0x5 && size >= 16 + 34 * 8 && rd_u32(&c[8..]) == 6 {
             // LC_UNIXTHREAD: flavor, count, ARM_THREAD_STATE64
             entry = rd_u64(&c[16 + 32 * 8..]).wrapping_add(slide); // pc after x0..x28, fp, lr, sp
@@ -1480,7 +1577,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                 }
                 let mut mapped: u64 = 0;
                 if filesize != 0 {
-                    if base != 0 && (fileoff > limit || filesize > limit - fileoff) {
+                    if fileoff > limit || filesize > limit - fileoff || filesize > vmsize {
                         unsafe { libc::close(fd) };
                         return 8;
                     }
@@ -1509,17 +1606,29 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         }
                     }
                     if (initprot & 4) != 0 {
-                        rewrite_tpidrro(vmaddr, filesize);
-                        if filetype == 7 && dyld_tramp != 0 {
+                        static DYLD: std::sync::OnceLock<LinkerIndex> = std::sync::OnceLock::new();
+                        let fast = filetype == 7 && dyld_tramp != 0;
+                        // SAFETY: mmap just returned a writable, page-aligned private
+                        // mapping of this slice. Ignore any trailing partial instruction.
+                        let text = unsafe { core::slice::from_raw_parts_mut(r.cast::<u32>(), (filesize / 4) as usize) };
+                        let candidates = if filetype == 7 && darwin::is_macos_sealed_host_path(cbuf(&host)) {
+                            LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
+                        } else {
+                            None
+                        };
+                        let mut sites = if let Some(index) = candidates {
+                            rewrite_indexed(text, index, fast)
+                        } else {
+                            rewrite_reads(text);
+                            Vec::new()
+                        };
+                        if fast {
                             // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-                            let w = vmaddr as *mut u32;
-                            let nw = filesize / 4;
-                            let mut sites: Vec<u64> = Vec::new();
-                            for k in 0..nw.saturating_sub(1) {
-                                // SAFETY: vmaddr..vmaddr+filesize is mapped writable above.
-                                if unsafe { *w.add(k as usize) == kSvcInsn && is_safe_svc_next(*w.add(k as usize + 1)) }
-                                {
-                                    sites.push(vmaddr + k * 4);
+                            if candidates.is_none() {
+                                for (k, pair) in text.windows(2).enumerate() {
+                                    if pair[0] == kSvcInsn && is_safe_svc_next(pair[1]) {
+                                        sites.push(vmaddr + k as u64 * 4);
+                                    }
                                 }
                             }
                             const kMaxOnePage: usize = ((vm::kPage - 0x20) / 24) as usize;
@@ -1530,11 +1639,15 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                                 for (k, &site) in sites.iter().enumerate() {
                                     let mut b_insn = 0u32;
                                     if encode_b(site, dyld_tramp + 0x20 + k as u64 * 16, &mut b_insn) {
-                                        // SAFETY: site is an aligned instruction in the writable text mapping.
-                                        unsafe { *(site as *mut u32) = b_insn };
+                                        text[((site - vmaddr) / 4) as usize] = b_insn;
+                                        if candidates.is_some() {
+                                            clear_cache(site, site + 4);
+                                        }
                                     }
                                 }
-                                clear_cache(vmaddr, vmaddr + filesize);
+                                if candidates.is_none() {
+                                    clear_cache(vmaddr, vmaddr + filesize);
+                                }
                                 ilog!(
                                     kLoad,
                                     "fast-svc: patched %zu svc sites in dyld @%#llx",
@@ -1591,7 +1704,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         g_platform.store(image.platform, Ordering::Relaxed);
     }
     let dev = trap::volume_dev(cbuf(&host)) as u32;
-    register_file(u64::from(dev), st.st_ino as u64, guest_path);
+    register_file(u64::from(dev), st.st_ino as u64, cbuf(&canonical));
     *out = Image { mh, entry, dev: u64::from(dev), ino: st.st_ino as u64, ..image };
     0
 }
@@ -1712,12 +1825,19 @@ pub fn build_stack(
     unsafe {
         let mut rnd = [0u64; 6];
         libc::syscall(libc::SYS_getrandom, rnd.as_mut_ptr(), core::mem::size_of_val(&rnd), 0u32);
+        let mut host = [0u8; path::kMax];
+        let mut canonical = [0u8; path::kMax];
+        let exe_path = if path::resolve(guest_path, true, &mut host, Some(&mut canonical), None) == 0 {
+            cbuf(&canonical)
+        } else {
+            guest_path
+        };
         let mut exec_apple = [0u8; path::kMax + 32];
         libc::snprintf(
             exec_apple.as_mut_ptr().cast(),
             exec_apple.len(),
             c"executable_path=%s".as_ptr(),
-            guest_path.as_ptr(),
+            exe_path.as_ptr(),
         );
         let cache = *g_cache.get();
         let mut apple = [[0u8; 160]; 12];
@@ -1750,11 +1870,20 @@ pub fn build_stack(
             cache.ino as c_ulonglong,
         );
         napple += 1;
+        let mut cdhash_hex = [b'0'; 41];
+        cdhash_hex[40] = 0;
+        if exe.has_cdhash {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for (k, &byte) in exe.cdhash.iter().enumerate() {
+                cdhash_hex[k * 2] = HEX[(byte >> 4) as usize];
+                cdhash_hex[k * 2 + 1] = HEX[(byte & 0xf) as usize];
+            }
+        }
         libc::snprintf(
             apple[napple].as_mut_ptr().cast(),
             160,
-            c"executable_cdhash=%040llx".as_ptr(),
-            0u64 as c_ulonglong,
+            c"executable_cdhash=%s".as_ptr(),
+            cdhash_hex.as_ptr().cast::<c_char>(),
         );
         napple += 1;
         libc::snprintf(
@@ -1904,6 +2033,50 @@ mod tests {
         assert!(is_safe_svc_next(0x54000043));
         assert!(is_safe_svc_next(0x54000042));
         assert!(!is_safe_svc_next(0xD503201F));
+    }
+
+    #[test]
+    fn sealed_linker_index_checks_both_timestamps_and_relocates_on_each_exec() {
+        let cache = std::sync::OnceLock::new();
+        let raw = [0xd53bd061, 0xd53bd042, kSvcInsn, 0xd65f03c0, kSvcInsn, 0xd503201f, kSvcInsn];
+        let key = LinkerSegment {
+            dev: 1,
+            ino: 8,
+            size: 16384,
+            mtime: (1, 1),
+            ctime: (2, 1),
+            offset: 0,
+            len: core::mem::size_of_val(&raw) as u64,
+        };
+        let idx = LinkerIndex::candidates(&cache, key, &raw).unwrap();
+        assert_eq!(idx, [0, 1, 2, 4, 6]);
+        let mut first = raw;
+        let mut next = raw;
+        let mut full = raw;
+        rewrite_reads(&mut full);
+        assert_eq!(rewrite_indexed(&mut first, idx, true), [first.as_ptr() as u64 + 8]);
+        let again = LinkerIndex::candidates(&cache, key, &next).unwrap();
+        assert_eq!(idx.as_ptr(), again.as_ptr());
+        assert_eq!(rewrite_indexed(&mut next, again, true), [next.as_ptr() as u64 + 8]);
+        assert_eq!(first, full);
+        assert_eq!(next, full);
+        next = raw;
+        assert!(rewrite_indexed(&mut next, again, false).is_empty());
+        assert_eq!(next, full);
+        for changed in [
+            LinkerSegment { offset: 4096, ..key },
+            LinkerSegment { len: key.len + 1, ..key },
+            LinkerSegment { size: 16385, ..key },
+            LinkerSegment { ino: 9, ..key },
+            LinkerSegment { dev: 2, ..key },
+            LinkerSegment { ctime: (2, 2), ..key },
+            LinkerSegment { mtime: (1, 2), ..key },
+        ] {
+            assert!(LinkerIndex::candidates(&cache, changed, &raw).is_none());
+        }
+        let dense = vec![kSvcInsn; 16385];
+        let large = LinkerSegment { len: dense.len() as u64 * 4, ..key };
+        assert!(LinkerIndex::candidates(&std::sync::OnceLock::new(), large, &dense).is_none());
     }
 
     #[test]
